@@ -52,6 +52,7 @@ impl View {
 }
 
 /// A screen-sized RGBA8888 (premultiplied) pixel buffer.
+#[derive(Clone)]
 pub struct Layer {
     pub w: u32,
     pub h: u32,
@@ -85,6 +86,10 @@ impl Layer {
         }
     }
     pub fn copy_from(&mut self, src: &Layer, r: IRect) {
+        if r == self.bounds() && self.w == src.w && self.h == src.h {
+            self.data.copy_from_slice(&src.data);
+            return;
+        }
         for y in r.y0..r.y1 {
             let range = self.row(r.x0, y, r.width());
             self.data[range.clone()].copy_from_slice(&src.data[range]);
@@ -501,6 +506,8 @@ pub fn draw_background(t: &mut Target, grid: bool) {
     let first = |start: f64, low: i32| (((low - reach) as f64 - start) / spacing).floor() as i64;
     let last = |start: f64, high: i32| (((high + reach) as f64 - start) / spacing).ceil() as i64;
     let (w, h) = (r.width(), r.height());
+    let max_r = radius + 0.5;
+    let max_r2 = max_r * max_r;
     let dot = [(GRID_DOT >> 16) as u8 as f32, (GRID_DOT >> 8) as u8 as f32, GRID_DOT as u8 as f32];
     let data = t.pm.data_mut();
     for iy in first(start_y, r.y0)..=last(start_y, r.y1) {
@@ -508,18 +515,58 @@ pub fn draw_background(t: &mut Target, grid: bool) {
         for ix in first(start_x, r.x0)..=last(start_x, r.x1) {
             let cx = (start_x + ix as f64 * spacing).round() as i32 - r.x0;
             for y in (cy - reach).max(0)..(cy + reach + 1).min(h) {
+                let dy = y - cy;
                 for x in (cx - reach).max(0)..(cx + reach + 1).min(w) {
-                    let d = (((x - cx) * (x - cx) + (y - cy) * (y - cy)) as f64).sqrt();
-                    let cover = (radius + 0.5 - d).clamp(0.0, 1.0) as f32;
-                    if cover <= 0.0 {
+                    let dx = x - cx;
+                    let d2 = (dx * dx + dy * dy) as f64;
+                    if d2 >= max_r2 {
                         continue;
                     }
+                    let cover = (max_r - d2.sqrt()).clamp(0.0, 1.0) as f32;
                     let i = (y as usize * w as usize + x as usize) * 4;
                     for c in 0..3 {
                         let old = data[i + c] as f32;
                         data[i + c] = (old + (dot[c] - old) * cover).round() as u8;
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Scales a cached snapshot into `dst` for fast live feedback during an active
+/// pinch-zoom gesture, avoiding a full vector repaint on every frame.
+pub fn blit_scaled(dst: &mut Layer, src: &Layer, src_view: View, dst_view: View) {
+    // A plain nearest-neighbour copy: tiny-skia's transformed draw_pixmap
+    // costs 100-350 ms per 4K frame on the TV, this a few ms.
+    let bg = BACKGROUND;
+    let px = [(bg >> 16) as u8, (bg >> 8) as u8, bg as u8, 0xff];
+    let (sw, sh, dw) = (src.w as usize, src.h as usize, dst.w as usize);
+    if dw == 0 || src.data.len() < sw * sh * 4 {
+        return;
+    }
+    let rel = dst_view.scale() / src_view.scale();
+    let (sox, soy) = src_view.offset_px();
+    let (dox, doy) = dst_view.offset_px();
+    // dst = src * rel + t, so src = (dst - t) / rel, sampled at pixel centres.
+    let (tx, ty) = (dox - sox * rel, doy - soy * rel);
+    let source = |d: usize, t: f64, len: usize| {
+        let s = ((d as f64 + 0.5 - t) / rel).floor();
+        (s >= 0.0 && s < len as f64).then_some(s as usize)
+    };
+    let cols: Vec<Option<usize>> = (0..dw).map(|x| source(x, tx, sw)).collect();
+    for (y, row) in dst.data.chunks_exact_mut(dw * 4).enumerate() {
+        let Some(sy) = source(y, ty, sh) else {
+            for out in row.chunks_exact_mut(4) {
+                out.copy_from_slice(&px);
+            }
+            continue;
+        };
+        let line = &src.data[sy * sw * 4..(sy + 1) * sw * 4];
+        for (out, col) in row.chunks_exact_mut(4).zip(&cols) {
+            match col {
+                Some(sx) => out.copy_from_slice(&line[sx * 4..sx * 4 + 4]),
+                None => out.copy_from_slice(&px),
             }
         }
     }
