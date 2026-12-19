@@ -65,3 +65,8 @@ export function colorFor(id: string): string {
 }
 
 export const now = () => Date.now();
+
+/** JSON with every non-ASCII character escaped, safe in an HTTP header. */
+export function headerJson(v: unknown): string {
+  return JSON.stringify(v).replace(/[\u007f-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}

@@ -363,6 +363,9 @@ fn disk_job(dir: &Path, job: Job) -> Option<Done> {
 
 // ------------------------------------------------------------ settings
 
+/// How often the library refreshes the team board list while it shows.
+const LIBRARY_REFRESH_MS: u64 = 30_000;
+
 /// How far ahead the live stroke is drawn for each prediction level, in ms.
 const PREDICT_MS: [f64; 4] = [0.0, 12.0, 24.0, 36.0];
 
@@ -387,6 +390,9 @@ struct Settings {
     multi_ink: bool,
     /// A wide touch (finger or the pen's back nib) erases.
     wide_erase: bool,
+    /// On team boards, outline what other people have selected. Off by
+    /// default: their cursors already say where they are working.
+    others_selections: bool,
     lang: String,
     /// Secret part of the Claude (MCP) address.
     mcp_key: String,
@@ -469,6 +475,7 @@ impl Settings {
             // other on an IR frame; writing wins.
             wide_erase: v.get("wideErase").and_then(Value::as_bool).unwrap_or(true)
                 && !v.get("multiInk").and_then(Value::as_bool).unwrap_or(false),
+            others_selections: v.get("othersSelections").and_then(Value::as_bool).unwrap_or(false),
             lang: v
                 .get("lang")
                 .and_then(Value::as_str)
@@ -498,6 +505,7 @@ impl Settings {
             "snap": self.snap, "font": self.font, "fullRes": self.full_res, "lang": self.lang,
             "fastInk": self.fast_ink, "predict": self.predict, "penPriority": self.pen_priority,
             "multiInk": self.multi_ink, "wideErase": self.wide_erase, "smooth": self.smooth, "dock": self.dock as u8,
+            "othersSelections": self.others_selections,
             "mcpKey": self.mcp_key, "remoteKey": self.remote_key, "server": self.server,
             "account": self.account.as_ref().map(|a| serde_json::json!({ "server": a.server, "token": a.token, "user": a.user.to_json() })),
         });
@@ -522,6 +530,7 @@ enum Opt {
     MultiInk,
     WideErase,
     Smooth,
+    OthersSelections,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -618,6 +627,9 @@ enum Act {
     /// Team boards.
     SignIn,
     SignOut,
+    /// Make a key so agents can use this person's team boards.
+    CreateAgentKey,
+    RemoveAgentKeys,
     Account,
     /// The avatar's menu on the library.
     AccountMenu,
@@ -744,7 +756,8 @@ enum Look {
     /// Someone else's pointer, with their name.
     Cursor { color: u32, name: String },
     /// A box around shapes someone else selected or changed.
-    Outline { color: u32, label: String, below: bool },
+    /// Someone else's selection on a team board: a thin, quiet outline.
+    Outline { color: u32 },
     Avatar { text: String, color: u32 },
     /// Who can open a board, on its card.
     Badge { access: team::Access },
@@ -839,6 +852,8 @@ struct Card {
     menu: Act,
     title: String,
     subtitle: String,
+    /// Someone else has it open right now.
+    live: bool,
     /// The local board file whose picture to show.
     thumb: Option<String>,
     access: team::Access,
@@ -1031,6 +1046,7 @@ enum ConfirmFor {
     Delete(String),
     DeleteTeam(String),
     RemoveMember(String),
+    RemoveAgentKeys,
     DeletePage,
     Install(String),
 }
@@ -1260,9 +1276,13 @@ pub struct App {
     sign_in: Option<SignIn>,
     team_boards: Vec<CloudBoard>,
     team_listed: bool,
+    /// When the library next asks the server who is on which board.
+    team_refresh_at: u64,
     tab: Tab,
     /// Team boards known to have been shared with named people.
     invited: HashSet<String>,
+    /// The agent key made in this session, shown until the app closes.
+    agent_key: Option<String>,
     /// A team board to show the share panel for once it opens.
     share_on_open: Option<String>,
     /// When New board was last tapped, so a second tap waits.
@@ -1449,8 +1469,10 @@ impl App {
             sign_in: None,
             team_boards: Vec::new(),
             team_listed: false,
+            team_refresh_at: 0,
             tab: Tab::All,
             invited: HashSet::new(),
+            agent_key: None,
             share_on_open: None,
             new_board_at: None,
             members: None,
@@ -1596,6 +1618,11 @@ impl App {
         overlay.into_iter().chain(toast).min()
     }
 
+    /// While the library shows team boards, it keeps "here now" current.
+    fn library_refresh_deadline(&self) -> Option<u64> {
+        (self.screen == Screen::Library && self.account().is_some() && self.team_listed).then_some(self.team_refresh_at)
+    }
+
     /// When [`App::frame`] next needs to run even without input.
     pub fn next_deadline(&self) -> Option<u64> {
         [
@@ -1607,6 +1634,7 @@ impl App {
             self.animation_deadline(),
             self.pad_seen.filter(|_| self.pad_shown()).map(|t| t + PAD_TTL),
             self.live_deadline(),
+            self.library_refresh_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1621,6 +1649,10 @@ impl App {
         self.take_net();
         self.take_cloud();
         self.take_room();
+        if self.library_refresh_deadline().is_some_and(|t| self.now >= t) {
+            self.team_refresh_at = self.now + LIBRARY_REFRESH_MS;
+            self.refresh_team();
+        }
         self.ed.tick(self.now);
         self.take_editor_events();
         self.send_presence();
@@ -2958,6 +2990,7 @@ impl App {
                     s.multi_ink &= !s.wide_erase;
                 }
                 Opt::Smooth => s.smooth = !s.smooth,
+                Opt::OthersSelections => s.others_selections = !s.others_selections,
             }),
             Act::FontPanel => self.panel(PanelKind::Fonts),
             Act::Font(f) => {
@@ -3047,7 +3080,7 @@ impl App {
                 self.show_toast("Copied");
             }
             Act::Nothing => {}
-            Act::SignIn | Act::SignOut | Act::Account | Act::AccountMenu | Act::Filter(_) | Act::OpenTeam(_) | Act::TeamMenu(_)
+            Act::SignIn | Act::SignOut | Act::CreateAgentKey | Act::RemoveAgentKeys | Act::Account | Act::AccountMenu | Act::Filter(_) | Act::OpenTeam(_) | Act::TeamMenu(_)
             | Act::ShareTeam(_) | Act::CopyBoardLink(_) | Act::RenameTeam(_) | Act::DeleteTeam(_) | Act::AddPerson | Act::MemberMenu(_) | Act::SetRole(..)
             | Act::RemoveMember(_) | Act::OrgAccess(_) => unreachable!("team actions run above"),
         }
@@ -3151,6 +3184,7 @@ impl App {
                 }
                 ConfirmFor::DeletePage => self.change_page(PageChange::Delete),
                 ConfirmFor::DeleteTeam(id) => self.delete_team(id),
+                ConfirmFor::RemoveAgentKeys => self.remove_agent_keys(),
                 ConfirmFor::RemoveMember(email) => {
                     self.remove_member(email);
                     self.share_panel();
@@ -3313,6 +3347,7 @@ impl App {
                     menu: Act::TeamMenu(c.board.id.clone()),
                     title: c.board.title.clone(),
                     subtitle: c.subtitle,
+                    live: c.live,
                     thumb: self.boards.iter().any(|b| b.id == local).then_some(local),
                     access: c.access,
                 }
@@ -3508,7 +3543,8 @@ impl App {
             let info_y = rect.bottom() - 92.0;
             let info_w = cw - 104.0;
             ui.label(Rf::new(x + 24.0, info_y + 6.0, info_w, 36.0), &card.title, Face::Bold, 26.0, TEXT1, false);
-            ui.label(Rf::new(x + 24.0, info_y + 44.0, info_w, 28.0), &card.subtitle, Face::Regular, 20.0, TEXT3, false);
+            let (face, tone) = if card.live { (Face::Medium, OK) } else { (Face::Regular, TEXT3) };
+            ui.label(Rf::new(x + 24.0, info_y + 44.0, info_w, 28.0), &card.subtitle, face, 20.0, tone, false);
             ui.push(
                 square(rect.right() - 80.0, rect.bottom() - 84.0, 72.0),
                 Look::IconBtn { ico: Ico::Kebab, size: 32.0, selected: false, enabled: true },
@@ -4356,7 +4392,7 @@ impl App {
                         row(Ico::Share, if self.live.is_some() { "Share and people…" } else { "Share board…" }, "", false, false, Act::Share),
                         row(
                             Ico::Claude,
-                            "Connect Claude…",
+                            "Connect agents…",
                             "",
                             false,
                             false,
@@ -4780,6 +4816,10 @@ impl App {
             }
             PanelKind::Claude => {
                 content.para("Add Inkboard as an MCP connector so Claude can read and edit the open board, add diagrams and get a picture of it.", TEXT2);
+                if self.account().is_some() {
+                    self.agent_rows(&mut content);
+                    content.y += 16.0;
+                }
                 content.heading("On this network");
                 if let Some(url) = self.lan_mcp() {
                     content.status("Local address available", true);
@@ -4799,6 +4839,10 @@ impl App {
                     "Anyone with these addresses can change the open board. Keep them private.",
                     DANGER,
                 );
+                if self.account().is_none() {
+                    content.y += 16.0;
+                    self.agent_rows(&mut content);
+                }
             }
             PanelKind::Share => self.share_rows(&mut content),
             PanelKind::Account => self.account_rows(&mut content),
@@ -4888,6 +4932,14 @@ impl App {
             Act::Toggle(Opt::FastInk),
         );
         right.toggle("Smooth ink", None, s.smooth, Act::Toggle(Opt::Smooth));
+        if s.account.is_some() {
+            right.toggle(
+                "Show what others select",
+                Some("A thin outline on team boards"),
+                s.others_selections,
+                Act::Toggle(Opt::OthersSelections),
+            );
+        }
         right.segments(
             "Ink prediction",
             380.0,
@@ -4937,7 +4989,7 @@ impl App {
                     "Sign in"
                 }
             }
-            PanelKind::Claude => "Connect Claude",
+            PanelKind::Claude => "Connect agents",
             PanelKind::Remote => "Phone remote",
             PanelKind::Fonts => "Text font",
             PanelKind::Settings => "Settings",
@@ -6679,6 +6731,8 @@ mod tests {
                 owner_email: "a@kenpath.com".into(),
                 updated_at: 1_000 + i,
                 members: 0,
+                edited_by: String::new(),
+                here: Vec::new(),
             })
             .collect();
         app.team_listed = true;

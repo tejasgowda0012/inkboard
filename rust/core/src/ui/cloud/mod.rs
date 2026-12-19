@@ -59,7 +59,9 @@ impl User {
 }
 
 pub fn initials(name: &str) -> String {
-    let mut out: String = name.split(|c: char| c.is_whitespace() || c == '.' || c == '@').filter(|w| !w.is_empty()).take(2)
+    // Words that start with a letter or digit, so "Claude · Ana" is CA.
+    let mut out: String = name.split(|c: char| c.is_whitespace() || c == '.' || c == '@')
+        .filter(|w| w.chars().next().is_some_and(char::is_alphanumeric)).take(2)
         .filter_map(|w| w.chars().next()).flat_map(char::to_uppercase).collect();
     if out.is_empty() {
         out.push('?');
@@ -115,6 +117,10 @@ pub struct CloudBoard {
     pub updated_at: i64,
     /// People invited besides the owner.
     pub members: u32,
+    /// Who changed it last, by name.
+    pub edited_by: String,
+    /// Names of the people and agents on it right now.
+    pub here: Vec<String>,
 }
 
 impl CloudBoard {
@@ -128,6 +134,8 @@ impl CloudBoard {
             owner_email: v["owner"]["email"].as_str().unwrap_or_default().to_string(),
             updated_at: v["updatedAt"].as_i64().unwrap_or_default(),
             members: v["members"].as_u64().unwrap_or_default() as u32,
+            edited_by: v["editedBy"].as_str().unwrap_or_default().to_string(),
+            here: v["here"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect(),
         })
     }
 }
@@ -178,6 +186,10 @@ pub enum Reply {
     /// A board changed (renamed, access changed), or the error.
     Board(String, Result<CloudBoard, ApiError>),
     Deleted(String, Result<(), ApiError>),
+    /// A new agent key's token, shown once, for this user id.
+    AgentKey(String, Result<String, ApiError>),
+    /// How many agent keys were removed.
+    AgentKeysRemoved(Result<usize, ApiError>),
 }
 
 pub enum SignInStep {
@@ -325,6 +337,23 @@ pub async fn remove_member(a: &Account, id: &str, email: &str) -> Result<Members
     api(&a.server, "DELETE", &format!("/api/boards/{id}/members/{email}"), Some(&a.token), None).await.map(|v| Members::from_json(&v))
 }
 
+/// A new key that lets an agent use this person's team boards (see the
+/// server's /agents guide).
+pub async fn create_agent_key(a: &Account, label: &str) -> Result<String, ApiError> {
+    let v = api(&a.server, "POST", "/api/agents", Some(&a.token), Some(&json!({ "label": label }))).await?;
+    v["token"].as_str().map(str::to_string).ok_or_else(|| ApiError::offline("Bad response"))
+}
+
+/// Removes every agent key this person made.
+pub async fn remove_agent_keys(a: &Account) -> Result<usize, ApiError> {
+    let v = api(&a.server, "GET", "/api/agents", Some(&a.token), None).await?;
+    let ids: Vec<String> = v["keys"].as_array().into_iter().flatten().filter_map(|k| k["id"].as_str().map(str::to_string)).collect();
+    for id in &ids {
+        api(&a.server, "DELETE", &format!("/api/agents/{id}"), Some(&a.token), None).await?;
+    }
+    Ok(ids.len())
+}
+
 pub async fn sign_out(a: &Account) {
     let _ = api(&a.server, "POST", "/api/auth/logout", Some(&a.token), None).await;
 }
@@ -433,11 +462,13 @@ impl Peer {
     /// ("page|tool") so the room needs no knowledge of pages.
     pub fn update(&mut self, v: &Value, now: u64) {
         let cursor = v["cursor"].as_array().and_then(|c| Some((c.first()?.as_f64()?, c.get(1)?.as_f64()?)));
-        if cursor != self.cursor {
+        let tool = v["tool"].as_str().unwrap_or_default();
+        // An agent's presence means it just changed something, even in the
+        // same spot as before, so its cursor shows again.
+        if cursor != self.cursor || tool.ends_with("|agent") {
             self.moved_at = now;
         }
         self.cursor = cursor;
-        let tool = v["tool"].as_str().unwrap_or_default();
         let (page, tool) = tool.split_once('|').unwrap_or(("", tool));
         self.page = page.to_string();
         self.tool = tool.to_string();
@@ -496,9 +527,23 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_working_in_the_same_spot_shows_again() {
+        let msg = json!({ "conn": "agent-1", "user": { "id": "agent:x", "name": "Claude · Ana" }, "cursor": [5, 5], "tool": "p1|agent" });
+        let mut p = Peer::from_json(&msg, 100).unwrap();
+        p.update(&msg, 30_000);
+        assert_eq!(p.moved_at, 30_000);
+        // People still count as moved only when their cursor moves.
+        let person = json!({ "conn": "c", "user": { "id": "u" }, "cursor": [5, 5], "tool": "p1|pen" });
+        let mut q = Peer::from_json(&person, 100).unwrap();
+        q.update(&person, 30_000);
+        assert_eq!(q.moved_at, 100);
+    }
+
+    #[test]
     fn initials_and_roles() {
         assert_eq!(initials("ben@example.com"), "BE");
         assert_eq!(initials(""), "?");
+        assert_eq!(initials("Claude · Ana"), "CA");
         assert!(Role::parse("editor").can_edit() && !Role::parse("viewer").can_edit());
     }
 }
