@@ -1742,54 +1742,82 @@ impl App {
 
     fn compose(&mut self, r: IRect) {
         let (w, h) = (r.width() as u32, r.height() as u32);
-        let frame = self.ed.frame();
-        let mut buf =
-            if self.screen == Screen::Board && frame.w == self.out.w && frame.h == self.out.h {
-                frame.read(r)
-            } else {
-                let px = [(PAGE >> 16) as u8, (PAGE >> 8) as u8, PAGE as u8, 0xff];
-                px.repeat(w as usize * h as usize)
-            };
-        if let Some(mut target) = PixmapMut::from_bytes(&mut buf, w, h) {
-            let mut rest = self.nodes.as_slice();
-            while let Some(first) = rest.first() {
-                let count = rest
-                    .iter()
-                    .take_while(|n| n.clip == first.clip && n.opacity == first.opacity)
-                    .count();
-                let (group, tail) = rest.split_at(count);
-                rest = tail;
-                let area = first.clip.map_or(r, |clip| r.intersect(&clip));
-                if first.opacity == 0
-                    || area.is_empty()
-                    || !group.iter().any(|n| n.paint_bounds().intersects(&area))
-                {
-                    continue;
-                }
-                if area == r && first.opacity == 255 {
-                    if let Some(pm) = PixmapMut::from_bytes(target.data_mut(), w, h) {
-                        self.draw_nodes(pm, area, group);
+        let whole = r == self.out.bounds();
+        let mut out_data = if whole {
+            std::mem::take(&mut self.out.data)
+        } else {
+            Vec::new()
+        };
+        {
+            let frame = self.ed.frame();
+            let board_frame =
+                self.screen == Screen::Board && frame.w == self.out.w && frame.h == self.out.h;
+            let mut scratch = Vec::new();
+            let buf: &mut [u8] = if whole {
+                if board_frame {
+                    out_data.copy_from_slice(&frame.data);
+                } else {
+                    let px = [(PAGE >> 16) as u8, (PAGE >> 8) as u8, PAGE as u8, 0xff];
+                    for chunk in out_data.chunks_exact_mut(4) {
+                        chunk.copy_from_slice(&px);
                     }
-                } else if let Some(mut layer) =
-                    tiny_skia::Pixmap::new(area.width() as u32, area.height() as u32)
-                {
-                    self.draw_nodes(layer.as_mut(), area, group);
-                    let paint = tiny_skia::PixmapPaint {
-                        opacity: f32::from(first.opacity) / 255.0,
-                        ..Default::default()
-                    };
-                    target.draw_pixmap(
-                        area.x0 - r.x0,
-                        area.y0 - r.y0,
-                        layer.as_ref(),
-                        &paint,
-                        tiny_skia::Transform::identity(),
-                        None,
-                    );
+                }
+                &mut out_data
+            } else {
+                scratch = if board_frame {
+                    frame.read(r)
+                } else {
+                    let px = [(PAGE >> 16) as u8, (PAGE >> 8) as u8, PAGE as u8, 0xff];
+                    px.repeat(w as usize * h as usize)
+                };
+                &mut scratch
+            };
+            if let Some(mut target) = PixmapMut::from_bytes(buf, w, h) {
+                let mut rest = self.nodes.as_slice();
+                while let Some(first) = rest.first() {
+                    let count = rest
+                        .iter()
+                        .take_while(|n| n.clip == first.clip && n.opacity == first.opacity)
+                        .count();
+                    let (group, tail) = rest.split_at(count);
+                    rest = tail;
+                    let area = first.clip.map_or(r, |clip| r.intersect(&clip));
+                    if first.opacity == 0
+                        || area.is_empty()
+                        || !group.iter().any(|n| n.paint_bounds().intersects(&area))
+                    {
+                        continue;
+                    }
+                    if area == r && first.opacity == 255 {
+                        if let Some(pm) = PixmapMut::from_bytes(target.data_mut(), w, h) {
+                            self.draw_nodes(pm, area, group);
+                        }
+                    } else if let Some(mut layer) =
+                        tiny_skia::Pixmap::new(area.width() as u32, area.height() as u32)
+                    {
+                        self.draw_nodes(layer.as_mut(), area, group);
+                        let paint = tiny_skia::PixmapPaint {
+                            opacity: f32::from(first.opacity) / 255.0,
+                            ..Default::default()
+                        };
+                        target.draw_pixmap(
+                            area.x0 - r.x0,
+                            area.y0 - r.y0,
+                            layer.as_ref(),
+                            &paint,
+                            tiny_skia::Transform::identity(),
+                            None,
+                        );
+                    }
                 }
             }
+            if !whole {
+                self.out.write(r, &scratch);
+            }
         }
-        self.out.write(r, &buf);
+        if whole {
+            self.out.data = out_data;
+        }
     }
 
     fn draw_nodes(&self, pm: PixmapMut<'_>, area: IRect, nodes: &[Node]) {
@@ -5701,7 +5729,78 @@ fn draw_empty_logo(p: &mut Painter, r: Rf) {
     }
 }
 
+/// Draws a raised panel. Its stacked shadow costs several blended passes
+/// over the panel's area, and panels are redrawn on every full frame (each
+/// pan or zoom step), so the finished panel is cached as a sprite and copied.
 fn draw_surface(p: &mut Painter, r: Rf, radius: f32, u: f32, level: u8, color: u32, border: bool) {
+    thread_local! {
+        static SPRITES: RefCell<HashMap<[u32; 10], Arc<tiny_skia::Pixmap>>> = RefCell::new(HashMap::new());
+    }
+    let pad = paint::elev_pad(u, level) + 2.0;
+    let (bx, by) = ((r.x - pad).floor(), (r.y - pad).floor());
+    let inner = Rf::new(r.x - bx, r.y - by, r.w, r.h);
+    let (sw, sh) = ((inner.x + r.w + pad).ceil() as u32, (inner.y + r.h + pad).ceil() as u32);
+    let key = [
+        inner.x.to_bits(),
+        inner.y.to_bits(),
+        r.w.to_bits(),
+        r.h.to_bits(),
+        radius.to_bits(),
+        u.to_bits(),
+        u32::from(level),
+        color,
+        u32::from(border),
+        sw,
+    ];
+    let sprite = SPRITES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(sprite) = cache.get(&key) {
+            return Some(sprite.clone());
+        }
+        let mut pm = tiny_skia::Pixmap::new(sw, sh)?;
+        draw_surface_direct(&mut Painter { pm: pm.as_mut(), ox: 0.0, oy: 0.0 }, inner, radius, u, level, color, border);
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let pm = Arc::new(pm);
+        cache.insert(key, pm.clone());
+        Some(pm)
+    });
+    match sprite {
+        Some(sprite) => blend_sprite(&mut p.pm, &sprite, (bx - p.ox) as i32, (by - p.oy) as i32),
+        None => draw_surface_direct(p, r, radius, u, level, color, border),
+    }
+}
+
+/// Source-over of a premultiplied sprite onto `dst` at an integer offset.
+fn blend_sprite(dst: &mut PixmapMut<'_>, src: &tiny_skia::Pixmap, x: i32, y: i32) {
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + sw).min(dw), (y + sh).min(dh));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (s, d) = (src.data(), dst.data_mut());
+    let n = (x1 - x0) as usize * 4;
+    for row in y0..y1 {
+        let so = (((row - y) * sw + (x0 - x)) * 4) as usize;
+        let doff = ((row * dw + x0) * 4) as usize;
+        for (o, i) in d[doff..doff + n].chunks_exact_mut(4).zip(s[so..so + n].chunks_exact(4)) {
+            match i[3] {
+                0 => {}
+                255 => o.copy_from_slice(i),
+                a => {
+                    let keep = 255 - u32::from(a);
+                    for c in 0..4 {
+                        o[c] = (u32::from(i[c]) + (u32::from(o[c]) * keep + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_surface_direct(p: &mut Painter, r: Rf, radius: f32, u: f32, level: u8, color: u32, border: bool) {
     p.elev(r, radius, u, level);
     p.rrect(r, radius, color);
     if border {
