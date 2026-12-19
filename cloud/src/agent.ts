@@ -134,7 +134,7 @@ export const TOOLS = [
   },
   {
     name: "update_shapes",
-    description: "Replace existing shapes by id with complete new fields. Read them with read_board first.",
+    description: "Replace existing shapes by id with complete new fields, every point included. Read them first with read_board, passing ids so long ink strokes come back in full.",
     inputSchema: { type: "object", properties: { board, page: onPage, shapes: { type: "array", items: shapeSchema, minItems: 1, maxItems: MAX_BATCH } }, required: ["board", "shapes"] },
     annotations: rw,
   },
@@ -178,7 +178,9 @@ export function cleanShape(raw: unknown): Record<string, unknown> {
   if (typeof tool !== "string" || !(SHAPE_TOOLS as readonly string[]).includes(tool)) {
     throw new ToolError(`Shape ${id}: tool must be one of ${SHAPE_TOOLS.join(", ")}`);
   }
-  if (!Array.isArray(s.points) || !s.points.length || s.points.length > MAX_POINTS) throw new ToolError(`Shape ${id}: points must list 1 to ${MAX_POINTS} [x, y] pairs`);
+  if (!Array.isArray(s.points) || !s.points.length || s.points.length > MAX_POINTS) {
+    throw new ToolError(`Shape ${id}: points must list 1 to ${MAX_POINTS} [x, y] pairs (read_board with ids gives a summarised stroke's points)`);
+  }
   const points = s.points.map((p) => {
     if (!Array.isArray(p) || p.length < 2 || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) throw new ToolError(`Shape ${id}: every point is [x, y] with finite numbers`);
     if (Math.abs(p[0]) > MAX_COORD || Math.abs(p[1]) > MAX_COORD) throw new ToolError(`Shape ${id}: coordinates must be within ±${MAX_COORD}`);
@@ -265,10 +267,16 @@ function locate(snap: Snapshot, page: unknown): (id: string) => string | undefin
 function summary(shape: Record<string, unknown>): Record<string, unknown> {
   const points = shape.points as number[][] | undefined;
   if (!Array.isArray(points) || points.length <= SUMMARY_POINTS) return shape;
-  const xs = points.map((p) => p[0]);
-  const ys = points.map((p) => p[1]);
+  // A loop, not Math.min(...xs): people's strokes can have 100k+ points.
+  let [l, t, r, b] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const [x, y] of points) {
+    l = Math.min(l, x);
+    t = Math.min(t, y);
+    r = Math.max(r, x);
+    b = Math.max(b, y);
+  }
   const { points: _, ...rest } = shape;
-  return { ...rest, bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], pointCount: points.length };
+  return { ...rest, bounds: [l, t, r, b], pointCount: points.length };
 }
 
 function ago(at: number): string {
@@ -297,7 +305,8 @@ export async function runTool(boards: Boards, name: string, args: Record<string,
       const limit = Math.min(200, Math.max(1, Number(args.limit) || 100));
       const wanted = Array.isArray(args.ids) ? new Set(args.ids.filter((i): i is string => typeof i === "string")) : null;
       const full = args.detail === true || wanted !== null;
-      const shown = wanted ? all.filter((i) => wanted.has((i.s.shape as { id: string }).id)) : onPage;
+      const explicit = typeof args.page === "string" && args.page ? args.page : null;
+      const shown = wanted ? all.filter((i) => wanted.has((i.s.shape as { id: string }).id) && (!explicit || i.s.page === explicit)) : onPage;
       const name = (u: string) => snap.people[u]?.name ?? "Someone";
       const recent = [...all].sort((a, b) => b.at - a.at).slice(0, 15)
         .map((i: Item) => ({ by: name(i.e), shape: (i.s.shape as { id?: string }).id, page: i.s.page, when: ago(i.at) }));
@@ -307,7 +316,11 @@ export async function runTool(boards: Boards, name: string, args: Record<string,
         revision: snap.rev,
         pages: pages.map((key, index) => ({ key, index, shapes: all.filter((i) => i.s.page === key).length })),
         page,
-        shapes: shown.slice(offset, offset + limit).map((i) => (full ? i.s.shape : summary(i.s.shape as Record<string, unknown>))),
+        shapes: shown.slice(offset, offset + limit).map((i) => {
+          const shape = full ? (i.s.shape as Record<string, unknown>) : summary(i.s.shape as Record<string, unknown>);
+          // Asked for by id, shapes may come from any page: say which.
+          return wanted ? { ...shape, page: i.s.page } : shape;
+        }),
         total: shown.length,
         nextOffset: offset + limit < shown.length ? offset + limit : null,
         here: peers.map((p) => ({ name: p.user.name, agent: p.agent === true, page: (p.tool ?? "").split("|")[0] || null })),
@@ -333,6 +346,8 @@ export async function runTool(boards: Boards, name: string, args: Record<string,
       if (name === "add_shapes") {
         page = typeof args.page === "string" && args.page ? args.page : pages[0] ?? "";
         if (pages.length && !pages.includes(page)) throw new ToolError(`No page ${page}. Pages: ${pages.join(", ")}`);
+        if (!pages.length && page && !/^[A-Za-z0-9_-]{1,24}$/.test(page)) throw new ToolError("A new page key is 1 to 24 letters, digits, - or _");
+        if (!pages.length && page) put.push({ id: PAGES_ID, pages: [page] });
         const where = locate(snap, page);
         const taken = shapes.find((s) => page && where(s.id as string) !== undefined);
         if (taken) throw new ToolError(`Shape ${taken.id} already exists; use update_shapes to change it`);
@@ -354,7 +369,8 @@ export async function runTool(boards: Boards, name: string, args: Record<string,
       }
       // The room checks these again as it applies the change, in case
       // someone else added or deleted the same shapes meanwhile.
-      const records = put.filter((r) => (r as { id: string }).id !== PAGES_ID).map((r) => (r as { id: string }).id);
+      // A new first page also needs the board to still have none.
+      const records = put.map((r) => (r as { id: string }).id);
       const check = name === "add_shapes" ? { absent: records } : { present: records };
       const revision = await boards.ops(id, role, { put, del: [], page, cursor: centre(shapes), ...check });
       return { revision, page, [name === "add_shapes" ? "added" : "updated"]: [...ids] };
@@ -427,14 +443,42 @@ async function rpc(boards: Boards, msg: Record<string, unknown>): Promise<unknow
   }
 }
 
+/** The body as text, or null once it passes `max` bytes (stops reading there). */
+async function readCapped(req: Request, max: number): Promise<string | null> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 /** Answers one Streamable HTTP request (stateless, JSON responses). */
 export async function mcp(boards: Boards, req: Request): Promise<Response> {
   if (req.method === "DELETE") return new Response(null, { status: 200 });
   if (req.method !== "POST") return new Response("Use POST", { status: 405, headers: { allow: "POST" } });
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_MCP_BYTES) {
+    return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request too large" } }, { status: 413 });
+  }
   let msg: unknown;
   try {
-    const body = await req.text();
-    if (body.length > MAX_MCP_BYTES) return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request too large" } }, { status: 413 });
+    const body = await readCapped(req, MAX_MCP_BYTES);
+    if (body === null) return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Request too large" } }, { status: 413 });
     msg = JSON.parse(body);
   } catch {
     return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, { status: 400 });

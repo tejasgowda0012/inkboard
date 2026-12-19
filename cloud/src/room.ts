@@ -24,6 +24,8 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env, Person, Role } from "./env";
 
+/** The record that lists a board's pages in order. */
+const PAGES_ID = "~pages";
 const CHUNK_BYTES = 512 << 10;
 const MAX_ID = 128;
 const MAX_SHAPE_BYTES = 4 << 20;
@@ -35,6 +37,8 @@ const LIVE_REFRESH_MS = 5 * 60_000;
 
 interface Attachment {
   conn: string;
+  /** Closed by the room; gone even before its close handshake ends. */
+  gone?: boolean;
   user: Person;
   role: Role;
   presence: Presence | null;
@@ -134,6 +138,8 @@ export class BoardRoom extends DurableObject<Env> {
       for (const ws of this.ctx.getWebSockets()) {
         const att = ws.deserializeAttachment() as Attachment;
         if (all || wanted.has(att.user.email.toLowerCase())) {
+          att.gone = true;
+          ws.serializeAttachment(att);
           ws.close(code ?? 4001, "Access changed");
           closed.add(ws);
           // Closing from here does not always reach webSocketClose.
@@ -222,6 +228,7 @@ export class BoardRoom extends DurableObject<Env> {
   private precondition(absent: string[], present: string[]): string | null {
     const live = (id: string) => this.sql.exec("SELECT 1 FROM shapes WHERE id = ? AND deleted = 0", id).toArray().length > 0;
     const taken = absent.find(live);
+    if (taken === PAGES_ID) return "Someone else just started this board; read it again and retry";
     if (taken) return `Shape ${taken.split("/").slice(1).join("/")} already exists; use update_shapes to change it`;
     const gone = present.find((id) => !live(id));
     if (gone) return `Shape ${gone.split("/").slice(1).join("/")} does not exist; use add_shapes to add it`;
@@ -291,7 +298,9 @@ export class BoardRoom extends DurableObject<Env> {
     const names: string[] = [];
     for (const ws of this.ctx.getWebSockets()) {
       if (closing?.has(ws)) continue;
-      const name = (ws.deserializeAttachment() as Attachment).user.name;
+      const att = ws.deserializeAttachment() as Attachment;
+      if (att.gone) continue;
+      const name = att.user.name;
       if (!names.includes(name)) names.push(name);
     }
     for (const a of this.agents()) if (!names.includes(a.user.name)) names.push(a.user.name);
@@ -335,6 +344,7 @@ export class BoardRoom extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === except) continue;
       const a = ws.deserializeAttachment() as Attachment;
+      if (a.gone) continue;
       out.push({ conn: a.conn, user: a.user, role: a.role, ...(a.presence ?? {}) });
     }
     for (const a of this.agents()) out.push({ conn: a.conn, user: a.user, role: "editor", agent: true, ...a.presence });

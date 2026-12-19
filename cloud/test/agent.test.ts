@@ -162,6 +162,22 @@ describe("agent tools", () => {
     const full = (await (await call(agent, "read_board", { board: board.id, ids: ["ink"] })).json()) as any;
     expect(full.shapes).toHaveLength(1);
     expect(full.shapes[0].points).toHaveLength(300);
+    expect(full.shapes[0].page).toBe(brief.page);
+  });
+
+  it("summarise a person's very long stroke", async () => {
+    const ana = await signIn("ana-l@example.com", "Ana");
+    const board = await newBoard(ana);
+    const { agent } = await agentKey(ana);
+    const a = await Client.connect(ana, board.id);
+    const points = Array.from({ length: 150_000 }, (_, i) => [i % 1000, i % 3]);
+    a.send({ t: "ops", id: 1, put: [{ id: "~pages", pages: ["p1"] }, { id: "p1/long", page: "p1", shape: { id: "long", tool: "pen", points } }] });
+    await a.next((m) => m.t === "ack");
+    a.close();
+    const read = await call(agent, "read_board", { board: board.id });
+    expect(read.status).toBe(200);
+    expect(((await read.json()) as any).shapes[0]).toMatchObject({ bounds: [0, 0, 999, 2], pointCount: 150_000 });
+    expect((await call(agent, "add_shapes", { board: board.id, page: "bad/page", shapes: [{ id: "q", tool: "text", points: [[0, 0]] }] })).status).toBe(400);
   });
 
   it("refuse sizes that would swamp every device", async () => {
@@ -184,8 +200,30 @@ describe("agent tools", () => {
     expect(((await vague.json()) as { error: string }).error).toMatch(/several pages/);
     const exact = (await (await call(agent, "delete_shapes", { board: board.id, page: "p2", ids: ["a"] })).json()) as { deleted: string[] };
     expect(exact.deleted).toEqual(["a"]);
+    const byPage = (await (await call(agent, "read_board", { board: board.id, page: first.page, ids: ["a"] })).json()) as any;
+    expect(byPage.shapes.map((x: any) => x.page)).toEqual([first.page]);
     const read = (await (await call(agent, "read_board", { board: board.id })).json()) as any;
     expect(read.pages).toEqual([{ key: first.page, index: 0, shapes: 1 }, { key: "p2", index: 1, shapes: 0 }]);
+  });
+
+  it("never start a board twice", async () => {
+    const ana = await signIn("ana-f@example.com", "Ana");
+    const board = await newBoard(ana);
+    const { agent } = await agentKey(ana);
+    const add = (id: string) => call(agent, "add_shapes", { board: board.id, shapes: [{ id, tool: "text", points: [[0, 0]] }] });
+    const results = await Promise.all([add("x"), add("y")]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
+    const read = (await (await call(agent, "read_board", { board: board.id })).json()) as any;
+    expect(read.pages).toHaveLength(1);
+  });
+
+  it("stop reading MCP bodies past 4 MB", async () => {
+    const ana = await signIn("ana-z@example.com", "Ana");
+    const { agent } = await agentKey(ana);
+    // 1.5M three-byte characters: 4.5 MB, though only 1.5M string units.
+    const big = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: { pad: "\u20ac".repeat(1_500_000) } });
+    const res = await SELF.fetch("https://inkboard.test/mcp", { method: "POST", headers: { authorization: `Bearer ${agent.token}` }, body: big });
+    expect(res.status).toBe(413);
   });
 
   it("limit MCP batches", async () => {

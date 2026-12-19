@@ -262,6 +262,7 @@ impl App {
 
     pub(super) fn refresh_team(&mut self) {
         let Some(a) = self.account().cloned() else { return };
+        self.team_refresh_at = self.now + super::LIBRARY_REFRESH_MS;
         cloud::spawn(&self.cloud_tx, &self.wake, async move { Reply::Boards(cloud::list_boards(&a).await) });
     }
 
