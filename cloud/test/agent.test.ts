@@ -3,8 +3,16 @@ import { describe, expect, it } from "vitest";
 import { cleanShape } from "../src/agent";
 import { Client, api, signIn, type Who } from "./helpers";
 
-async function newBoard(who: Who, title = "Plan") {
-  return (await (await api(who, "POST", "/api/boards", { title })).json()) as { id: string };
+/** A board as the app makes it: opened at once, with its first page "p1". */
+async function newBoard(who: Who, title = "Plan", open = true) {
+  const board = (await (await api(who, "POST", "/api/boards", { title })).json()) as { id: string };
+  if (open) {
+    const c = await Client.connect(who, board.id);
+    c.send({ t: "ops", id: 1, put: [{ id: "~pages", pages: ["p1"] }] });
+    await c.next((m) => m.t === "ack");
+    c.close();
+  }
+  return board;
 }
 
 async function agentKey(who: Who, label = "Claude") {
@@ -68,7 +76,6 @@ describe("agent tools", () => {
     expect(ops.by).toBe(join.user.id);
     const shapes = ops.items.filter((i: any) => i.s.shape).map((i: any) => i.s);
     expect(shapes[0]).toMatchObject({ id: `${out.page}/n1`, page: out.page, shape: { id: "n1", tool: "text", color: 0xffff0000 } });
-    expect(ops.items.some((i: any) => i.s.id === "~pages")).toBe(true);
     const presence = await a.next((m) => m.t === "presence" && m.conn === join.conn);
     expect(presence.tool).toBe(`${out.page}|agent`);
     expect(presence.cursor).toEqual([50, 25]);
@@ -206,15 +213,13 @@ describe("agent tools", () => {
     expect(read.pages).toEqual([{ key: first.page, index: 0, shapes: 1 }, { key: "p2", index: 1, shapes: 0 }]);
   });
 
-  it("never start a board twice", async () => {
+  it("leave a board's first page to the apps", async () => {
     const ana = await signIn("ana-f@example.com", "Ana");
-    const board = await newBoard(ana);
+    const board = await newBoard(ana, "Never opened", false);
     const { agent } = await agentKey(ana);
-    const add = (id: string) => call(agent, "add_shapes", { board: board.id, shapes: [{ id, tool: "text", points: [[0, 0]] }] });
-    const results = await Promise.all([add("x"), add("y")]);
-    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
-    const read = (await (await call(agent, "read_board", { board: board.id })).json()) as any;
-    expect(read.pages).toHaveLength(1);
+    const res = await call(agent, "add_shapes", { board: board.id, shapes: [{ id: "x", tool: "text", points: [[0, 0]] }] });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/open it once in Inkboard/);
   });
 
   it("stop reading MCP bodies past 4 MB", async () => {

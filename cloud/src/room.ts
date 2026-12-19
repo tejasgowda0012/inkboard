@@ -24,8 +24,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env, Person, Role } from "./env";
 
-/** The record that lists a board's pages in order. */
-const PAGES_ID = "~pages";
 const CHUNK_BYTES = 512 << 10;
 const MAX_ID = 128;
 const MAX_SHAPE_BYTES = 4 << 20;
@@ -228,7 +226,6 @@ export class BoardRoom extends DurableObject<Env> {
   private precondition(absent: string[], present: string[]): string | null {
     const live = (id: string) => this.sql.exec("SELECT 1 FROM shapes WHERE id = ? AND deleted = 0", id).toArray().length > 0;
     const taken = absent.find(live);
-    if (taken === PAGES_ID) return "Someone else just started this board; read it again and retry";
     if (taken) return `Shape ${taken.split("/").slice(1).join("/")} already exists; use update_shapes to change it`;
     const gone = present.find((id) => !live(id));
     if (gone) return `Shape ${gone.split("/").slice(1).join("/")} does not exist; use add_shapes to add it`;

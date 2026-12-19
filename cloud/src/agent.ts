@@ -344,18 +344,14 @@ export async function runTool(boards: Boards, name: string, args: Record<string,
       const put: unknown[] = [];
       let page: string;
       if (name === "add_shapes") {
-        page = typeof args.page === "string" && args.page ? args.page : pages[0] ?? "";
-        if (pages.length && !pages.includes(page)) throw new ToolError(`No page ${page}. Pages: ${pages.join(", ")}`);
-        if (!pages.length && page && !/^[A-Za-z0-9_-]{1,24}$/.test(page)) throw new ToolError("A new page key is 1 to 24 letters, digits, - or _");
-        if (!pages.length && page) put.push({ id: PAGES_ID, pages: [page] });
+        // The apps own the page list; a board gets its first page when
+        // someone opens it, which the app does as soon as it makes one.
+        if (!pages.length) throw new ToolError("This board has no pages yet. Ask someone to open it once in Inkboard, then try again.");
+        page = typeof args.page === "string" && args.page ? args.page : pages[0];
+        if (!pages.includes(page)) throw new ToolError(`No page ${page}. Pages: ${pages.join(", ")}`);
         const where = locate(snap, page);
-        const taken = shapes.find((s) => page && where(s.id as string) !== undefined);
+        const taken = shapes.find((s) => where(s.id as string) !== undefined);
         if (taken) throw new ToolError(`Shape ${taken.id} already exists; use update_shapes to change it`);
-        if (!page) {
-          // A board nobody has opened yet gets its first page.
-          page = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
-          put.push({ id: PAGES_ID, pages: [page] });
-        }
         for (const s of shapes) put.push({ id: `${page}/${s.id}`, page, shape: s });
       } else {
         const where = locate(snap, args.page);
@@ -369,7 +365,6 @@ export async function runTool(boards: Boards, name: string, args: Record<string,
       }
       // The room checks these again as it applies the change, in case
       // someone else added or deleted the same shapes meanwhile.
-      // A new first page also needs the board to still have none.
       const records = put.map((r) => (r as { id: string }).id);
       const check = name === "add_shapes" ? { absent: records } : { present: records };
       const revision = await boards.ops(id, role, { put, del: [], page, cursor: centre(shapes), ...check });
