@@ -19,12 +19,22 @@
 //   GET    /api/boards/:id/socket        WebSocket into the board's room
 //   PUT    /api/assets/:sha256           image bytes, content addressed
 //   GET    /api/assets/:sha256
+//   GET    /api/agents                   this person's agent keys
+//   POST   /api/agents                   {label} -> new agent key, shown once
+//   DELETE /api/agents/:id
+//
+// Agents (agent key only, see src/agent.ts):
+//   GET    /agents, /llms.txt            how to connect, as plain text
+//   GET    /cli.mjs                      a small command-line client
+//   POST   /mcp                          Model Context Protocol
+//   POST   /api/agent/:tool              the same tools as plain JSON
 
-import { authenticate, emailAllowed, pollDeviceLogin, revokeSession, startDeviceLogin } from "./auth";
+import { agentGuide, agentPerson, cli, mcp, publicOrigin, runTool, ToolError, type Boards } from "./agent";
+import { agentKeys, authenticate, createAgentKey, emailAllowed, pollDeviceLogin, revokeAgentKey, revokeSession, startDeviceLogin, type Authed } from "./auth";
 import type { Env, Person, Role, User } from "./env";
 import { download, homePage } from "./site";
 import { finishWebLogin, startWebLogin } from "./weblogin";
-import { HttpError, colorFor, error, json, now, readJson, sha256Hex } from "./util";
+import { HttpError, colorFor, error, headerJson, json, now, readJson, sha256Hex } from "./util";
 
 export { BoardRoom } from "./room";
 
@@ -40,7 +50,13 @@ interface BoardRow {
   created_at: number;
   updated_at: number;
   archived: number;
+  edited_by?: string;
+  live?: string;
+  live_at?: number;
 }
+
+/** Who is on a board is trusted for this long after a room last wrote it. */
+const LIVE_MS = 12 * 3600 * 1000;
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
@@ -66,6 +82,8 @@ async function route(req: Request, env: Env): Promise<Response> {
     if (path === "/auth/google/callback") return finishWebLogin(env, url);
     const dl = /^\/download\/([a-z]+)$/.exec(path);
     if (dl) return download(dl[1]) ?? error(404, "No download for that platform");
+    if (path === "/agents" || path === "/llms.txt") return text(agentGuide(publicOrigin(url)), "text/markdown; charset=utf-8");
+    if (path === "/cli.mjs") return text(cli(publicOrigin(url)), "text/javascript; charset=utf-8");
   }
 
   if (path === "/api/auth/device" && method === "POST") {
@@ -79,6 +97,33 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
 
   const user = await authenticate(env, req);
+
+  const tool = /^\/api\/agent\/([a-z_]+)$/.exec(path);
+  if (path === "/mcp" || tool) {
+    if (!user.agent) throw new HttpError(403, "Use an agent key (Settings → Claude → Team boards → Create agent key)", "agent_key");
+    const boards = agentBoards(env, user);
+    if (path === "/mcp") return mcp(boards, req);
+    if (method !== "POST" && method !== "GET") return error(405, "Use POST");
+    const args = method === "POST" ? await readJson(req, 4 << 20) : {};
+    try {
+      return json(await runTool(boards, tool![1], args));
+    } catch (e) {
+      if (e instanceof ToolError) return error(400, e.message, "bad_request");
+      throw e;
+    }
+  }
+  if (user.agent) throw new HttpError(403, "Agent keys only open /mcp and /api/agent", "agent_key");
+
+  if (path === "/api/agents" && method === "GET") return json({ keys: await agentKeys(env, user.id) });
+  if (path === "/api/agents" && method === "POST") {
+    const body = await readJson<{ label?: string }>(req);
+    return json(await createAgentKey(env, user.id, String(body.label ?? "")), 201);
+  }
+  const key = /^\/api\/agents\/([0-9a-f]{16})$/.exec(path);
+  if (key && method === "DELETE") {
+    if (!(await revokeAgentKey(env, user.id, key[1]))) throw new HttpError(404, "No such agent key", "not_found");
+    return json({ keys: await agentKeys(env, user.id) });
+  }
 
   if (path === "/api/me" && method === "GET") return json(publicUser(user));
   if (path === "/api/auth/logout" && method === "POST") {
@@ -187,6 +232,21 @@ async function access(env: Env, user: User, boardId: string): Promise<{ board: B
   return { board, role };
 }
 
+function text(body: string, type: string): Response {
+  return new Response(body, { headers: { "content-type": type, "cache-control": "public, max-age=300" } });
+}
+
+/** Names of the people on a board now, if a room said so recently. */
+function here(b: BoardRow): string[] {
+  if (!b.live || !b.live_at || now() - b.live_at > LIVE_MS) return [];
+  try {
+    const v = JSON.parse(b.live);
+    return Array.isArray(v) ? v.filter((n): n is string => typeof n === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 function boardJson(b: BoardRow, role: Role, _user: User, owner?: { name: string; email: string }) {
   return {
     id: b.id,
@@ -197,6 +257,8 @@ function boardJson(b: BoardRow, role: Role, _user: User, owner?: { name: string;
     owner: owner ?? null,
     createdAt: b.created_at,
     updatedAt: b.updated_at,
+    editedBy: b.edited_by ?? "",
+    here: here(b),
   };
 }
 
@@ -233,10 +295,46 @@ function roomStub(env: Env, boardId: string) {
   return env.ROOMS.get(env.ROOMS.idFromName(boardId));
 }
 
+/** The boards an agent key can reach, for the agent tools. */
+function agentBoards(env: Env, user: Authed): Boards {
+  const internal = (boardId: string, path: string, init?: RequestInit) => roomStub(env, boardId).fetch(`https://room/internal/${path}`, init);
+  return {
+    async list() {
+      return (await listBoards(env, user)).map((b) => ({ id: b.id, title: b.title, role: b.role, updatedAt: b.updatedAt, editedBy: b.editedBy, here: b.here }));
+    },
+    async open(boardId) {
+      if (!/^[0-9a-f-]{36}$/.test(boardId)) throw new ToolError("board must be a board id from list_boards");
+      const { board, role } = await access(env, user, boardId);
+      return { title: board.title, role };
+    },
+    async snapshot(boardId) {
+      return (await internal(boardId, "snapshot")).json();
+    },
+    async presence(boardId) {
+      return (await internal(boardId, "presence")).json();
+    },
+    async ops(boardId, role, body) {
+      const res = await internal(boardId, "ops", {
+        method: "POST",
+        headers: {
+          "x-ink-user": headerJson(agentPerson(user)),
+          "x-ink-role": role,
+          "x-ink-board": boardId,
+          "x-ink-agent": user.agent!.id,
+        },
+        body: JSON.stringify(body),
+      });
+      const out = (await res.json()) as { rev?: number; error?: string };
+      if (!res.ok) throw new ToolError(out.error ?? "The board refused the change");
+      return out.rev ?? 0;
+    },
+  };
+}
+
 async function room(env: Env, boardId: string, user: User, role: Role, req: Request): Promise<Response> {
   const headers = new Headers();
   for (const [k, v] of req.headers) if (!k.toLowerCase().startsWith("x-ink-")) headers.set(k, v);
-  headers.set("x-ink-user", JSON.stringify(person(user)));
+  headers.set("x-ink-user", headerJson(person(user)));
   headers.set("x-ink-role", role);
   headers.set("x-ink-board", boardId);
   return roomStub(env, boardId).fetch(new Request(req.url, { method: req.method, headers }));

@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "npm run build:web && (wrangler deploy || (sleep 10 && wrangler deploy)) && wrangler d1 migrations apply DB --remote",
+    "deploy": "npm run build:web && (wrangler d1 migrations apply DB --remote || true) && (wrangler deploy || (sleep 10 && wrangler deploy)) && wrangler d1 migrations apply DB --remote",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",

@@ -28,8 +28,8 @@ use std::sync::Arc;
 pub(super) const CACHE_PREFIX: &str = "cloud-";
 /// Cursors that have not moved for this long fade away.
 const CURSOR_IDLE_MS: u64 = 20_000;
-/// How long someone else's change stays highlighted.
-const FLASH_MS: u64 = 1_800;
+/// A still cursor drops its name tag after this long, leaving the arrow.
+const CURSOR_LABEL_MS: u64 = 2_500;
 /// Smallest gap between presence messages.
 const PRESENCE_MS: u64 = 50;
 
@@ -106,14 +106,6 @@ impl Drop for SignIn {
     }
 }
 
-/// A shape someone else just changed.
-struct Flash {
-    page: String,
-    shape: String,
-    user: String,
-    until: u64,
-}
-
 /// The open team board's connection and everyone on it.
 pub(super) struct Live {
     pub cloud_id: String,
@@ -132,7 +124,6 @@ pub(super) struct Live {
     /// Something others see may have changed since the last presence message.
     presence_due: bool,
     cursor: Option<(f64, f64)>,
-    flashes: Vec<Flash>,
     pub refused: Option<String>,
     /// When the last "view only" notice showed.
     view_only_notice: u64,
@@ -399,6 +390,19 @@ impl App {
                     self.show_toast("Board deleted");
                 }
                 Reply::Deleted(_, Err(e)) => self.api_error(&e),
+                Reply::AgentKey(Ok(token)) => {
+                    self.agent_key = Some(token);
+                    self.full = true;
+                }
+                Reply::AgentKeysRemoved(Ok(n)) => {
+                    self.agent_key = None;
+                    self.show_toast(&match n {
+                        0 => "No agent keys to remove".to_string(),
+                        1 => "Agent key removed".to_string(),
+                        n => format!("{n} agent keys removed"),
+                    });
+                }
+                Reply::AgentKey(Err(e)) | Reply::AgentKeysRemoved(Err(e)) => self.api_error(&e),
             }
         }
     }
@@ -481,7 +485,6 @@ impl App {
             presence_at: 0,
             presence_due: true,
             cursor: None,
-            flashes: Vec::new(),
             refused: None,
             view_only_notice: 0,
         });
@@ -642,14 +645,9 @@ impl App {
             "ops" => {
                 let by = m["by"].as_str().unwrap_or_default().to_string();
                 let items = m["items"].as_array().cloned().unwrap_or_default();
+                // Others' changes simply appear: their cursor already shows
+                // who is working where, and selecting a shape says who made it.
                 let changes = live.replica.remote(&items, m["del"].as_array().map_or(&[][..], |v| v), m["rev"].as_u64());
-                if by != me {
-                    for item in &items {
-                        if let Some(Record::Shape { page, shape }) = parse_record(&item["s"]) {
-                            live.flashes.push(Flash { page, shape: shape["id"].as_str().unwrap_or_default().to_string(), user: by.clone(), until: now + FLASH_MS });
-                        }
-                    }
-                }
                 self.apply_changes(changes, Some(by));
                 self.mark_unsaved();
             }
@@ -808,7 +806,6 @@ impl App {
         let tl = self.ed.world(Pt::ZERO);
         let br = self.ed.world(Pt::new(w, h));
         let Some(live) = self.live.as_mut() else { return };
-        live.flashes.retain(|f| f.until > now);
         if !live.synced || live.online != Some(true) {
             return;
         }
@@ -825,14 +822,19 @@ impl App {
         }
     }
 
-    /// When something about the others changes on its own (cursor fading,
-    /// highlights ending).
+    /// When something about the others changes on its own (a cursor's
+    /// name tag folding away, a cursor fading).
     pub(super) fn live_deadline(&self) -> Option<u64> {
         let live = self.live.as_ref()?;
-        let flash = live.flashes.iter().map(|f| f.until).min();
-        let fade = live.peers.values().filter(|p| p.cursor.is_some()).map(|p| p.moved_at + CURSOR_IDLE_MS).filter(|t| *t > self.now).min();
+        let fade = live
+            .peers
+            .values()
+            .filter(|p| p.cursor.is_some())
+            .flat_map(|p| [p.moved_at + CURSOR_LABEL_MS, p.moved_at + CURSOR_IDLE_MS])
+            .filter(|t| *t > self.now)
+            .min();
         let presence = (live.presence_due && live.synced).then_some((live.presence_at + PRESENCE_MS).max(self.now));
-        [flash, fade, presence].into_iter().flatten().min()
+        [fade, presence].into_iter().flatten().min()
     }
 
     // ------------------------------------------------------------- layout
@@ -860,29 +862,23 @@ impl App {
         ("Someone".into(), TEXT3)
     }
 
-    fn outline_for(&self, ui: &mut Ui, ids: &[String], color: u32, label: String) {
+    fn outline_for(&self, ui: &mut Ui, ids: &[String], color: u32) {
         let shapes: Vec<_> = self.ed.doc.shapes().iter().filter(|s| ids.contains(&s.id)).cloned().collect();
         let Some(b) = crate::document::scene_bounds(&shapes) else { return };
         let (x0, y0) = self.to_ui(b.l, b.t, ui.u);
         let (x1, y1) = self.to_ui(b.r, b.b, ui.u);
-        let pad = 6.0;
-        let (w, h) = ((x1 - x0 + 2.0 * pad).max(40.0), (y1 - y0 + 2.0 * pad).max(12.0) + 30.0);
-        // The name sits above the box, or below it at the top of the screen.
-        let below = y0 - pad - 30.0 < 4.0;
-        let y = if below { y0 - pad } else { y0 - pad - 30.0 };
-        ui.push(Rf::new(x0 - pad, y, w, h), Look::Outline { color, label, below }, None);
+        let pad = 4.0;
+        ui.push(Rf::new(x0 - pad, y0 - pad, x1 - x0 + 2.0 * pad, y1 - y0 + 2.0 * pad), Look::Outline { color }, None);
     }
 
-    /// Others' selections, recent changes and cursors, under the toolbars.
+    /// Others' cursors, and their selections when asked for, under the toolbars.
     pub(super) fn layout_live(&self, ui: &mut Ui) {
         let Some(live) = &self.live else { return };
         let page = self.pages.get(self.page).map(|p| p.key.as_str()).unwrap_or_default();
-        for p in live.peers.values().filter(|p| p.page == page && !p.selection.is_empty()) {
-            self.outline_for(ui, &p.selection, p.user.color, p.user.first_name().to_string());
-        }
-        for f in live.flashes.iter().filter(|f| f.page == page) {
-            let (name, color) = self.name_of(&f.user);
-            self.outline_for(ui, std::slice::from_ref(&f.shape), color, name);
+        if self.settings.others_selections {
+            for p in live.peers.values().filter(|p| p.page == page && !p.selection.is_empty()) {
+                self.outline_for(ui, &p.selection, p.user.color);
+            }
         }
         let (w, h) = self.extent();
         for p in live.peers.values().filter(|p| p.page == page) {
@@ -894,9 +890,10 @@ impl App {
             if x < -40.0 || y < -40.0 || x > w || y > h {
                 continue;
             }
-            let name = p.user.first_name().to_string();
-            let width = 40.0 + font::measure(Face::Medium, 20.0, &name).0 + 28.0;
-            ui.push(Rf::new(x, y, width, 64.0), Look::Cursor { color: p.user.color, name }, None);
+            // The name shows while the cursor moves, then folds away.
+            let name = if self.now < p.moved_at + CURSOR_LABEL_MS { p.user.first_name().to_string() } else { String::new() };
+            let width = if name.is_empty() { 32.0 } else { 40.0 + font::measure(Face::Medium, 18.0, &name).0 + 24.0 };
+            ui.push(Rf::new(x, y, width, 60.0), Look::Cursor { color: p.user.color, name }, None);
         }
     }
 
@@ -970,6 +967,38 @@ impl App {
     }
 
     // -------------------------------------------------------------- panels
+
+    /// The Claude panel's team boards part: agent keys for any agent, on
+    /// any network.
+    pub(super) fn agent_rows(&self, content: &mut PanelRows) {
+        content.heading("Team boards, from anywhere");
+        let Some(a) = self.account() else {
+            content.para("Sign in to let Claude, Codex, Cursor or any other agent work on your team boards from anywhere, next to the people on them.", TEXT2);
+            return;
+        };
+        let button = |text: &str, kind: ButtonKind, act: Act| (72.0, Look::Button { icon: None, text: text.into(), kind, pill: false, level: 0 }, Some(act));
+        let server = a.server.trim_end_matches('/');
+        match &self.agent_key {
+            None => {
+                content.para("An agent key lets an agent read and draw on the team boards you can open. Everyone on the board sees it as its own person, with a cursor where it works.", TEXT2);
+                let (h, look, act) = button("Create agent key", ButtonKind::Primary, Act::CreateAgentKey);
+                content.push(h, look, act);
+            }
+            Some(key) => {
+                content.status("Agent key ready. Copy it now: it is shown only once.", true);
+                content.para("Claude Code:", TEXT2);
+                content.copy_code(&format!("claude mcp add --transport http inkboard {server}/mcp --header \"Authorization: Bearer {key}\""));
+                content.para("Codex, Cursor and any other MCP client: this address, with the key as a Bearer token.", TEXT2);
+                content.copy_code(&format!("{server}/mcp"));
+                content.copy_code(key);
+                content.para("Scripts and other agents, over plain HTTP:", TEXT2);
+                content.copy_code(&format!("curl {server}/api/agent/list_boards -H \"Authorization: Bearer {key}\""));
+            }
+        }
+        content.para(&format!("Setup for every agent: {server}/agents"), TEXT2);
+        let (h, look, act) = button("Remove all agent keys", ButtonKind::DangerTint, Act::RemoveAgentKeys);
+        content.push(h, look, act);
+    }
 
     pub(super) fn account_rows(&self, content: &mut PanelRows) {
         let button = |text: &str, kind: ButtonKind, act: Act| (72.0, Look::Button { icon: None, text: text.into(), kind, pill: false, level: 0 }, Some(act));
@@ -1115,6 +1144,8 @@ impl App {
                 }
             }
             Act::SignOut => self.sign_out(),
+            Act::CreateAgentKey => self.request(|a| async move { Reply::AgentKey(cloud::create_agent_key(&a, "Claude").await) }),
+            Act::RemoveAgentKeys => self.request(|a| async move { Reply::AgentKeysRemoved(cloud::remove_agent_keys(&a).await) }),
             Act::AccountMenu => self.menu(MenuKind::Account, act),
             Act::Filter(tab) => {
                 self.tab = *tab;
@@ -1236,20 +1267,17 @@ pub(super) fn draw_look(p: &mut Painter, look: &Look, r: Rf, u: f32) -> bool {
             p.polygon(&outline, 0xffffffff);
             let inner: Vec<(f32, f32)> = arrow.iter().map(|(ax, ay)| (x + (ax - x) * 0.82 + 1.6 * s, y + (ay - y) * 0.82 + 2.4 * s)).collect();
             p.polygon(&inner, *color);
-            let label = Rf::new(x + 18.0 * s, y + 30.0 * s, r.w - 18.0 * s, 32.0 * s);
-            p.rrect(label, 16.0 * s, *color);
-            p.text(Face::Medium, 20.0 * s, name, label.x + 14.0 * s, super::baseline(label, Face::Medium, 20.0 * s), 0xffffffff);
+            if !name.is_empty() {
+                let label = Rf::new(x + 18.0 * s, y + 30.0 * s, r.w - 18.0 * s, 28.0 * s);
+                p.rrect(label, 14.0 * s, *color);
+                p.text(Face::Medium, 18.0 * s, name, label.x + 12.0 * s, super::baseline(label, Face::Medium, 18.0 * s), 0xffffffff);
+            }
             true
         }
-        Look::Outline { color, label, below } => {
-            let tag = 30.0 * u;
-            let body = if *below { Rf::new(r.x, r.y, r.w, r.h - tag) } else { Rf::new(r.x, r.y + tag, r.w, r.h - tag) };
-            p.rrect_line(body, 8.0 * u, *color, 3.0 * u);
-            let tw = font::measure(Face::Medium, 18.0 * u, label).0 + 20.0 * u;
-            let ty = if *below { body.bottom() + 2.0 * u } else { r.y };
-            let t = Rf::new(r.x, ty, tw, tag - 2.0 * u);
-            p.rrect(t, 8.0 * u, *color);
-            p.text(Face::Medium, 18.0 * u, label, t.x + 10.0 * u, super::baseline(t, Face::Medium, 18.0 * u), 0xffffffff);
+        Look::Outline { color } => {
+            // Half-transparent and thin, so it never competes with the ink.
+            let quiet = (color & 0x00ff_ffff) | 0x8000_0000;
+            p.rrect_line(r, 6.0 * u, quiet, 1.5 * u);
             true
         }
         Look::Badge { access } => {
@@ -1369,7 +1397,32 @@ pub(super) struct TeamCard<'a> {
     pub board: &'a CloudBoard,
     /// "Edited 5 min ago", with the owner's name first on boards shared with you.
     pub subtitle: String,
+    /// Someone else has it open right now.
+    pub live: bool,
     pub access: Access,
+}
+
+/// "Ana and Ben here now" while others have the board open, otherwise
+/// "Edited by Ana 5 min ago"; true when it is the first.
+fn card_subtitle(b: &CloudBoard, me: Option<&str>) -> (String, bool) {
+    let first = |n: &str| n.split_whitespace().next().unwrap_or(n).to_string();
+    let others: Vec<String> = b.here.iter().filter(|n| Some(n.as_str()) != me).map(|n| first(n)).collect();
+    if !others.is_empty() {
+        let who = match others.as_slice() {
+            [one] => one.clone(),
+            [a, b] => format!("{a} and {b}"),
+            [a, rest @ ..] => format!("{a} and {} others", rest.len()),
+            [] => unreachable!(),
+        };
+        return (format!("{who} here now"), true);
+    }
+    let edited = match (b.updated_at > 0, b.edited_by.as_str()) {
+        (false, _) => "New".to_string(),
+        (true, by) if by.is_empty() || Some(by) == me => format!("Edited {}", ago(b.updated_at)),
+        (true, by) => format!("Edited by {} {}", first(by), ago(b.updated_at)),
+    };
+    let subtitle = if b.role == Role::Owner { edited } else { format!("{}  ·  {edited}", person_name(&b.owner_name, &b.owner_email)) };
+    (subtitle, false)
 }
 
 /// The boards the current filter keeps, most recently changed first.
@@ -1379,9 +1432,8 @@ pub(super) fn team_cards(app: &App) -> Vec<TeamCard<'_>> {
     boards
         .into_iter()
         .map(|b| {
-            let edited = if b.updated_at > 0 { format!("Edited {}", ago(b.updated_at)) } else { "New".to_string() };
-            let subtitle = if b.role == Role::Owner { edited } else { format!("{}  ·  {edited}", person_name(&b.owner_name, &b.owner_email)) };
-            TeamCard { board: b, subtitle, access: app.access_of(b) }
+            let (subtitle, live) = card_subtitle(b, app.me().map(|m| m.name.as_str()));
+            TeamCard { board: b, subtitle, live, access: app.access_of(b) }
         })
         .collect()
 }
@@ -1477,6 +1529,8 @@ mod tests {
         assert_eq!(ana.live.as_ref().unwrap().role, Role::Owner);
         let account = ana.account().unwrap().clone();
         cloud::block_on(cloud::add_member(&account, &cloud_id, &ben.me().unwrap().email, Role::Editor)).unwrap();
+        // Ben's list was fetched at sign-in, maybe before Ana shared; look again.
+        ben.refresh_team();
 
         pump(&mut [&mut ben], &mut t, |a| a[0].team_boards.iter().any(|b| b.id == cloud_id));
         assert!(ben.cards().iter().any(|c| c.title == "Pairing"));
@@ -1495,7 +1549,7 @@ mod tests {
         ben.ed.undo();
         assert!(ben.ed.doc.contains("r1"));
 
-        // Ana's pointer shows on Ben's screen, and her board changes flash there.
+        // Ana's pointer shows on Ben's screen; her changes just appear.
         ana.hover(300.0, 200.0);
         pump(&mut [&mut ana, &mut ben], &mut t, |a| a[1].live.as_ref().unwrap().peers.values().any(|p| p.cursor.is_some()));
         ana.ed.doc.select(Some("r1"));
@@ -1508,14 +1562,55 @@ mod tests {
         ana.ed.doc.select(None);
         let nodes = ben.layout();
         assert!(nodes.iter().any(|n| matches!(&n.look, Look::Cursor { name, .. } if name == ana.me().unwrap().first_name())));
+        // No boxes around what others select or change, unless asked for.
+        assert!(!nodes.iter().any(|n| matches!(n.look, Look::Outline { .. })));
+        ben.settings.others_selections = true;
+        assert!(ben.layout().iter().any(|n| matches!(n.look, Look::Outline { .. })));
+        ben.settings.others_selections = false;
+        // A still cursor keeps its arrow but folds its name away.
+        t += CURSOR_LABEL_MS + 100;
+        ben.frame(t);
+        assert!(ben.layout().iter().any(|n| matches!(&n.look, Look::Cursor { name, .. } if name.is_empty())));
 
         // Ben moves it; Ana sees the move, now edited by Ben.
         let moved = ben.ed.doc.get("r1").unwrap().with_points(vec![Pt::new(50.0, 50.0), Pt::new(240.0, 160.0)]);
         ben.ed.apply_shapes(vec![moved], Vec::new());
         ben.take_editor_events();
         pump(&mut [&mut ana, &mut ben], &mut t, |a| a[0].ed.doc.get("r1").is_some_and(|s| s.points[0].x == 50.0));
+        assert!(!ana.layout().iter().any(|n| matches!(n.look, Look::Outline { .. })), "Ben's change must not be boxed");
         ana.ed.doc.select(Some("r1"));
         assert!(ana.attribution_line().unwrap().contains(&format!("edited by {}", ben.me().unwrap().first_name())));
+
+        // An agent with Ana's key draws on the board; Ben sees it arrive as
+        // its own participant, with a cursor where it worked.
+        ana.run(Act::Claude);
+        ana.run(Act::CreateAgentKey);
+        pump(&mut [&mut ana], &mut t, |a| a[0].agent_key.is_some());
+        let key = ana.agent_key.clone().unwrap();
+        let panel = ana.layout();
+        assert!(panel.iter().any(|n| matches!(&n.act, Some(Act::Copy(c)) if c.contains("claude mcp add --transport http inkboard") && c.contains(&key))));
+        ana.frame(t + 20);
+        snapshot(&ana, "ana-agent-key");
+        ana.dismiss();
+        let added = cloud::http::api_blocking(
+            &server,
+            "POST",
+            "/api/agent/add_shapes",
+            Some(&key),
+            Some(&json!({ "board": cloud_id, "shapes": [{ "id": "agent-note", "tool": "text", "points": [[400, 300]], "text": "From an agent" }] })),
+        )
+        .unwrap();
+        assert_eq!(added["added"], json!(["agent-note"]));
+        pump(&mut [&mut ana, &mut ben], &mut t, |a| a[1].ed.doc.contains("agent-note") && a[1].live.as_ref().unwrap().peers.values().any(|p| p.user.name.starts_with("Claude")));
+        ben.ed.doc.select(Some("agent-note"));
+        assert!(ben.attribution_line().unwrap().starts_with("Added by Claude"));
+        ben.ed.doc.select(None);
+        assert!(ben.layout().iter().any(|n| matches!(&n.look, Look::Cursor { name, .. } if name == "Claude")));
+        ben.frame(t + 20);
+        snapshot(&ben, "ben-sees-agent");
+        ana.run(Act::RemoveAgentKeys);
+        pump(&mut [&mut ana], &mut t, |a| a[0].agent_key.is_none());
+        assert!(cloud::http::api_blocking(&server, "POST", "/api/agent/list_boards", Some(&key), None).is_err(), "removed keys stop working");
 
         ana.frame(t + 20);
         snapshot(&ana, "ana-after-ben-moved");
@@ -1578,6 +1673,8 @@ mod tests {
             owner_email: format!("{}@kenpath.com", owner.to_lowercase().replace(' ', ".")),
             updated_at: super::super::wall_millis() - minutes_ago * 60_000,
             members: 0,
+            edited_by: String::new(),
+            here: Vec::new(),
         }
     }
 
@@ -1592,6 +1689,23 @@ mod tests {
 
     fn titles(app: &App) -> Vec<String> {
         app.cards().into_iter().map(|c| c.title).collect()
+    }
+
+    #[test]
+    fn cards_say_who_is_here_or_who_edited_last() {
+        let mut b = board("a", "Plan", Role::Owner, "none", "Shashank Rao", 5);
+        assert_eq!(card_subtitle(&b, Some("Shashank Rao")), ("Edited 5 min ago".to_string(), false));
+        b.edited_by = "Ana Iyer".into();
+        assert_eq!(card_subtitle(&b, Some("Shashank Rao")).0, "Edited by Ana 5 min ago");
+        // The person themselves on another device does not count.
+        b.here = vec!["Shashank Rao".into()];
+        assert!(!card_subtitle(&b, Some("Shashank Rao")).1);
+        b.here = vec!["Shashank Rao".into(), "Ana Iyer".into(), "Claude · Ana".into()];
+        assert_eq!(card_subtitle(&b, Some("Shashank Rao")), ("Ana and Claude here now".to_string(), true));
+        b.here.push("Ben Thomas".into());
+        assert_eq!(card_subtitle(&b, Some("Shashank Rao")).0, "Ana and 2 others here now");
+        let shared = board("c", "Sketches", Role::Editor, "none", "Ana Iyer", 600);
+        assert_eq!(card_subtitle(&shared, Some("Shashank Rao")).0, "Ana Iyer  ·  Edited 10 h ago");
     }
 
     #[test]

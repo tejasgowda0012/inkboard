@@ -35,10 +35,13 @@ Inkboard is built for writing by hand on large touch panels in classrooms and me
 - Import images, SVG, PDF, PowerPoint, Word and Excel files. Export as PNG.
 
 **Collaboration**
-- **Team boards:** sign in with Google Workspace and edit the same board from many devices at once, with live cursors, selections, presence and per-shape authorship. Boards stay usable offline and sync on reconnect.
+- **Team boards:** sign in with Google Workspace and edit the same board from many devices at once, with live cursors, presence and per-shape authorship. Boards stay usable offline and sync on reconnect.
+- **Quiet presence:** others' changes simply appear, with no boxes around them. Cursors show a name while moving, then fold to an arrow. Select a shape to see who made it. Outlines of others' selections are an opt-in setting.
+- **Board list:** each team board says who is on it now, or who edited it last.
 - Owner, editor and viewer roles, invitations by email, and organisation-wide sharing.
 - **Phone as a writing pad:** write, erase and move the board on a large display from a phone.
-- **Claude connector:** a built-in MCP server lets Claude read the board, add diagrams, text and shapes, and see a picture of the board.
+- **Agents on team boards, from anywhere:** create an agent key in the app and connect Claude, Codex, Cursor or any MCP client to `https://whiteboard.kenpathlabs.com/mcp`, or use the same tools as plain JSON (`/api/agent/<tool>`) or the small CLI. Agents appear on the board as their own participant ("Claude · Ana") with a cursor where they work. Setup for every agent: [whiteboard.kenpathlabs.com/agents](https://whiteboard.kenpathlabs.com/agents).
+- **Claude connector on the local network:** the app's built-in MCP server lets Claude read the open board, add diagrams, text and shapes, and see a picture of it.
 
 ## Platforms
 

@@ -182,18 +182,68 @@ function socketToken(req: Request): string {
   return offered.find((p) => p.startsWith("bearer."))?.slice(7) ?? "";
 }
 
-export async function authenticate(env: Env, req: Request): Promise<User & { tokenHash: string }> {
+export type Authed = User & {
+  tokenHash: string;
+  /** Set for agent keys, which only open the MCP endpoint. */
+  agent: { id: string; label: string } | null;
+};
+
+export async function authenticate(env: Env, req: Request): Promise<Authed> {
   const header = req.headers.get("authorization") ?? "";
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : socketToken(req);
   if (!token) throw new HttpError(401, "Sign in first", "signed_out");
   const tokenHash = await sha256Hex(token);
   const row = await env.DB.prepare(
-    `SELECT u.id, u.email, u.name, u.picture, u.disabled, s.expires_at, s.revoked
+    `SELECT u.id, u.email, u.name, u.picture, u.disabled, s.expires_at, s.revoked, s.agent, s.label
      FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
-  ).bind(tokenHash).first<User & { disabled: number; expires_at: number; revoked: number }>();
+  ).bind(tokenHash).first<User & { disabled: number; expires_at: number; revoked: number; agent: number; label: string }>();
   if (!row || row.revoked || row.expires_at < now()) throw new HttpError(401, "Your sign-in has expired", "signed_out");
   if (row.disabled || !emailAllowed(env, row.email)) throw new HttpError(403, "This account can no longer sign in", "disabled");
-  return { id: row.id, email: row.email, name: row.name, picture: row.picture, tokenHash };
+  const agent = row.agent ? { id: agentKeyId(tokenHash), label: row.label || "Agent" } : null;
+  return { id: row.id, email: row.email, name: row.name, picture: row.picture, tokenHash, agent };
+}
+
+/** The public id of an agent key: the start of its token's hash. */
+export function agentKeyId(tokenHash: string): string {
+  return tokenHash.slice(0, 16);
+}
+
+const AGENT_KEY_MS = 90 * 24 * 3600 * 1000;
+const MAX_AGENT_KEYS = 20;
+
+export interface AgentKey {
+  id: string;
+  label: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export async function agentKeys(env: Env, userId: string): Promise<AgentKey[]> {
+  const { results } = await env.DB.prepare(
+    "SELECT token_hash, label, created_at, expires_at FROM sessions WHERE user_id = ? AND agent = 1 AND revoked = 0 AND expires_at > ? ORDER BY created_at DESC",
+  ).bind(userId, now()).all<{ token_hash: string; label: string; created_at: number; expires_at: number }>();
+  return results.map((r) => ({ id: agentKeyId(r.token_hash), label: r.label, createdAt: r.created_at, expiresAt: r.expires_at }));
+}
+
+/** A new agent key; the token is shown once and only its hash is kept. */
+export async function createAgentKey(env: Env, userId: string, label: string): Promise<AgentKey & { token: string }> {
+  if ((await agentKeys(env, userId)).length >= MAX_AGENT_KEYS) {
+    throw new HttpError(400, `You can have up to ${MAX_AGENT_KEYS} agent keys. Remove one first.`, "too_many");
+  }
+  const clean = label.replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 40) || "Claude";
+  const token = "ink_agent_" + randomToken(32);
+  const tokenHash = await sha256Hex(token);
+  const t = now();
+  await env.DB.prepare("INSERT INTO sessions (token_hash, user_id, device, created_at, expires_at, agent, label) VALUES (?, ?, 'agent', ?, ?, 1, ?)")
+    .bind(tokenHash, userId, t, t + AGENT_KEY_MS, clean).run();
+  return { id: agentKeyId(tokenHash), label: clean, createdAt: t, expiresAt: t + AGENT_KEY_MS, token };
+}
+
+export async function revokeAgentKey(env: Env, userId: string, id: string): Promise<boolean> {
+  if (!/^[0-9a-f]{16}$/.test(id)) return false;
+  const r = await env.DB.prepare("UPDATE sessions SET revoked = 1 WHERE user_id = ? AND agent = 1 AND revoked = 0 AND substr(token_hash, 1, 16) = ?")
+    .bind(userId, id).run();
+  return r.meta.changes > 0;
 }
 
 export async function revokeSession(env: Env, tokenHash: string) {

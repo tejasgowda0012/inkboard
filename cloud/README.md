@@ -31,7 +31,7 @@ By hand:
 1. `npm ci`, then `npx wrangler login`.
 2. In Google Cloud Console → Google Auth Platform → Clients, create an OAuth client of type **TVs and Limited Input devices**. Put its id in `GOOGLE_CLIENT_ID` in `wrangler.toml`, then run `npx wrangler secret put GOOGLE_CLIENT_SECRET`.
 3. Set `ALLOWED_DOMAINS` in `wrangler.toml` (comma-separated). Only these Workspace domains can sign in.
-4. `npm run deploy`. It creates the database and bucket by name if they don't exist, deploys, and applies `migrations/`.
+4. `npm run deploy`. It creates the database and bucket by name if they don't exist, applies `migrations/` (before deploying, and again after for a first deploy), and deploys.
 5. To point an app at another server, set `INKBOARD_SERVER` or the app's `server` setting.
 
 ## Develop
@@ -57,3 +57,17 @@ All `/api/*` calls except sign-in take `Authorization: Bearer <session token>`.
 | `GET/PUT /api/boards/:id/members`, `DELETE /api/boards/:id/members/:email` | |
 | `GET /api/boards/:id/socket` | WebSocket into the board's room; protocol at the top of `src/room.ts` |
 | `PUT/GET /api/assets/:sha256` | Images up to 32 MB |
+| `GET/POST /api/agents`, `DELETE /api/agents/:id` | Agent keys: list, create `{label}` (token shown once), remove |
+
+### Agents
+
+Agent keys are sessions that open only the agent endpoints, and only the boards their person can open. On a board an agent is its own participant (`Claude · Ana`): it joins on its first change, its cursor points at what it changed and it leaves after a minute without changes. Board text is treated as content, never as instructions.
+
+| Call | |
+|---|---|
+| `GET /agents` (also `/llms.txt`) | Setup for Claude Code, Codex, Cursor, curl and the CLI, as plain text |
+| `GET /cli.mjs` | Command-line client: `INKBOARD_KEY=… node inkboard.mjs <tool> '{json}'` |
+| `POST /mcp` | Model Context Protocol, Streamable HTTP with JSON responses |
+| `POST /api/agent/:tool` | The same tools as plain JSON: `list_boards`, `read_board`, `add_shapes`, `update_shapes`, `delete_shapes` |
+
+Formulas, graphs and images are left to the apps' local connector, which can check them.
