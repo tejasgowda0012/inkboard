@@ -186,8 +186,8 @@ pub enum Reply {
     /// A board changed (renamed, access changed), or the error.
     Board(String, Result<CloudBoard, ApiError>),
     Deleted(String, Result<(), ApiError>),
-    /// A new agent key's token, shown once.
-    AgentKey(Result<String, ApiError>),
+    /// A new agent key's token, shown once, for this user id.
+    AgentKey(String, Result<String, ApiError>),
     /// How many agent keys were removed.
     AgentKeysRemoved(Result<usize, ApiError>),
 }
@@ -462,11 +462,13 @@ impl Peer {
     /// ("page|tool") so the room needs no knowledge of pages.
     pub fn update(&mut self, v: &Value, now: u64) {
         let cursor = v["cursor"].as_array().and_then(|c| Some((c.first()?.as_f64()?, c.get(1)?.as_f64()?)));
-        if cursor != self.cursor {
+        let tool = v["tool"].as_str().unwrap_or_default();
+        // An agent's presence means it just changed something, even in the
+        // same spot as before, so its cursor shows again.
+        if cursor != self.cursor || tool.ends_with("|agent") {
             self.moved_at = now;
         }
         self.cursor = cursor;
-        let tool = v["tool"].as_str().unwrap_or_default();
         let (page, tool) = tool.split_once('|').unwrap_or(("", tool));
         self.page = page.to_string();
         self.tool = tool.to_string();
@@ -522,6 +524,19 @@ mod tests {
         assert_eq!((p.cursor, p.page.as_str(), p.moved_at), (None, "pg2", 20));
         let m = presence_message("pg1", Some((1.0, 2.0)), &["a".into()], "pen", [0.0, 0.0, 10.0, 10.0]);
         assert_eq!(m["tool"], "pg1|pen");
+    }
+
+    #[test]
+    fn an_agent_working_in_the_same_spot_shows_again() {
+        let msg = json!({ "conn": "agent-1", "user": { "id": "agent:x", "name": "Claude · Ana" }, "cursor": [5, 5], "tool": "p1|agent" });
+        let mut p = Peer::from_json(&msg, 100).unwrap();
+        p.update(&msg, 30_000);
+        assert_eq!(p.moved_at, 30_000);
+        // People still count as moved only when their cursor moves.
+        let person = json!({ "conn": "c", "user": { "id": "u" }, "cursor": [5, 5], "tool": "p1|pen" });
+        let mut q = Peer::from_json(&person, 100).unwrap();
+        q.update(&person, 30_000);
+        assert_eq!(q.moved_at, 100);
     }
 
     #[test]

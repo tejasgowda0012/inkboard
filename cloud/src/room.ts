@@ -30,6 +30,8 @@ const MAX_SHAPE_BYTES = 4 << 20;
 const MAX_SELECTION = 500;
 const TOUCH_MS = 15_000;
 const AGENT_IDLE_MS = 60_000;
+/** While anyone is connected, the board list hears who is here this often. */
+const LIVE_REFRESH_MS = 5 * 60_000;
 
 interface Attachment {
   conn: string;
@@ -68,6 +70,7 @@ export class BoardRoom extends DurableObject<Env> {
   private sql: SqlStorage;
   private lastTouch = 0;
   private lastEditor = "";
+  private liveAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -127,10 +130,17 @@ export class BoardRoom extends DurableObject<Env> {
     if (url.pathname === "/internal/revalidate" && req.method === "POST") {
       const { emails, all, code } = (await req.json()) as { emails?: string[]; all?: boolean; code?: number };
       const wanted = new Set((emails ?? []).map((e) => e.toLowerCase()));
+      const closed = new Set<WebSocket>();
       for (const ws of this.ctx.getWebSockets()) {
         const att = ws.deserializeAttachment() as Attachment;
-        if (all || wanted.has(att.user.email.toLowerCase())) ws.close(code ?? 4001, "Access changed");
+        if (all || wanted.has(att.user.email.toLowerCase())) {
+          ws.close(code ?? 4001, "Access changed");
+          closed.add(ws);
+          // Closing from here does not always reach webSocketClose.
+          this.broadcast({ t: "leave", conn: att.conn }, ws);
+        }
       }
+      if (closed.size) await this.writeLive(closed);
       return new Response(null, { status: 204 });
     }
     if (url.pathname === "/internal/snapshot") {
@@ -138,7 +148,14 @@ export class BoardRoom extends DurableObject<Env> {
     }
     if (url.pathname === "/internal/ops" && req.method === "POST") {
       if (!user || role === "viewer" || !role) return new Response("Forbidden", { status: 403 });
-      const body = (await req.json()) as { put?: unknown[]; del?: unknown[]; page?: string; cursor?: [number, number] | null };
+      const body = (await req.json()) as {
+        put?: unknown[]; del?: unknown[]; page?: string; cursor?: [number, number] | null;
+        /** Record ids that must not exist, or must exist, for the change to apply. */
+        absent?: string[]; present?: string[];
+      };
+      // Checked and applied with no await between, so nothing changes in between.
+      const conflict = this.precondition(body.absent ?? [], body.present ?? []);
+      if (conflict) return Response.json({ error: conflict }, { status: 409 });
       const agent = req.headers.get("x-ink-agent");
       if (agent) this.remember(user);
       const result = this.apply(user, body.put ?? [], body.del ?? [], null);
@@ -199,7 +216,16 @@ export class BoardRoom extends DurableObject<Env> {
   private left(ws: WebSocket) {
     const att = ws.deserializeAttachment() as Attachment;
     this.broadcast({ t: "leave", conn: att.conn }, ws);
-    this.ctx.waitUntil(this.writeLive(ws));
+    this.ctx.waitUntil(this.writeLive(new Set([ws])));
+  }
+
+  private precondition(absent: string[], present: string[]): string | null {
+    const live = (id: string) => this.sql.exec("SELECT 1 FROM shapes WHERE id = ? AND deleted = 0", id).toArray().length > 0;
+    const taken = absent.find(live);
+    if (taken) return `Shape ${taken.split("/").slice(1).join("/")} already exists; use update_shapes to change it`;
+    const gone = present.find((id) => !live(id));
+    if (gone) return `Shape ${gone.split("/").slice(1).join("/")} does not exist; use add_shapes to add it`;
+    return null;
   }
 
   private remember(user: Person) {
@@ -236,9 +262,12 @@ export class BoardRoom extends DurableObject<Env> {
     await this.scheduleLeave();
   }
 
+  /** The next alarm: an agent leaving, or refreshing who is here. */
   private async scheduleLeave() {
-    const next = this.sql.exec<{ until: number | null }>("SELECT MIN(until) AS until FROM agents").toArray()[0]?.until;
-    if (next) await this.ctx.storage.setAlarm(next + 500);
+    const leave = this.sql.exec<{ until: number | null }>("SELECT MIN(until) AS until FROM agents").toArray()[0]?.until;
+    const refresh = this.ctx.getWebSockets().length ? Date.now() + LIVE_REFRESH_MS : null;
+    const next = Math.min(leave ? leave + 500 : Infinity, refresh ?? Infinity);
+    if (Number.isFinite(next)) await this.ctx.storage.setAlarm(next);
   }
 
   /** Agents that stopped changing things leave. */
@@ -247,23 +276,27 @@ export class BoardRoom extends DurableObject<Env> {
     const gone = this.sql.exec<{ conn: string }>("SELECT conn FROM agents WHERE until <= ?", t).toArray();
     this.sql.exec("DELETE FROM agents WHERE until <= ?", t);
     for (const g of gone) this.broadcast({ t: "leave", conn: g.conn }, null);
-    if (gone.length) await this.writeLive(null);
+    // Rewritten even with no change, so a list that outlives a lost room expires.
+    await this.writeLive(null);
     await this.scheduleLeave();
   }
 
-  /** Writes who is on the board to the board list, leaving out `closing`. */
-  private async writeLive(closing: WebSocket | null) {
+  /** Writes who is on the board to the board list, leaving out `closing`.
+   * An older write that lands late never replaces a newer one. */
+  private async writeLive(closing: Set<WebSocket> | null) {
     const board = this.meta("board");
     if (!board) return;
+    const at = Math.max(Date.now(), this.liveAt + 1);
+    this.liveAt = at;
     const names: string[] = [];
     for (const ws of this.ctx.getWebSockets()) {
-      if (ws === closing) continue;
+      if (closing?.has(ws)) continue;
       const name = (ws.deserializeAttachment() as Attachment).user.name;
       if (!names.includes(name)) names.push(name);
     }
     for (const a of this.agents()) if (!names.includes(a.user.name)) names.push(a.user.name);
     try {
-      await this.env.DB.prepare("UPDATE boards SET live = ?, live_at = ? WHERE id = ?").bind(JSON.stringify(names.slice(0, 20)), Date.now(), board).run();
+      await this.env.DB.prepare("UPDATE boards SET live = ?, live_at = ? WHERE id = ? AND live_at < ?").bind(JSON.stringify(names.slice(0, 20)), at, board, at).run();
     } catch {
       // The list is cosmetic; the next join or leave writes it again.
     }
@@ -350,7 +383,7 @@ export class BoardRoom extends DurableObject<Env> {
     this.send(ws, { t: "sync", items: chunk, del: full ? [] : del });
     this.send(ws, { t: "synced", rev });
     this.broadcast({ t: "join", conn: att.conn, user: att.user, role: att.role }, ws);
-    this.ctx.waitUntil(this.writeLive(null));
+    this.ctx.waitUntil(this.writeLive(null).then(() => this.scheduleLeave()));
   }
 
   /** Stores a batch under one new revision and tells everyone except `from`. */

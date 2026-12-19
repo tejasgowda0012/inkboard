@@ -126,8 +126,75 @@ describe("agent tools", () => {
     const bad = await rpc(agent, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "add_shapes", arguments: { board: board.id, shapes: [{ id: "b", tool: "arrow", points: [[0, 0]] }] } } });
     expect(bad.body.result.isError).toBe(true);
     expect(bad.body.result.content[0].text).toMatch(/two points/);
+    const unknown = await rpc(agent, { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "nope", arguments: {} } });
+    expect(unknown.body.error.code).toBe(-32602);
+    // A response from the client gets no answer.
+    expect((await rpc(agent, { jsonrpc: "2.0", id: 9, result: {} })).status).toBe(202);
     // Normal sessions are pointed at agent keys.
     expect((await rpc(ana, { jsonrpc: "2.0", id: 5, method: "tools/list" })).status).toBe(403);
+  });
+
+  it("never let two adds of one id both succeed", async () => {
+    const ana = await signIn("ana-c@example.com", "Ana");
+    const board = await newBoard(ana);
+    const { agent } = await agentKey(ana);
+    const add = (text: string) => call(agent, "add_shapes", { board: board.id, shapes: [{ id: "same", tool: "text", points: [[0, 0]], text }] });
+    // Make the board's page first, so both adds race on the shape alone.
+    expect((await call(agent, "add_shapes", { board: board.id, shapes: [{ id: "first", tool: "text", points: [[0, 0]] }] })).status).toBe(200);
+    const results = await Promise.all([add("one"), add("two"), add("three")]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400, 400]);
+    // Updating a shape deleted meanwhile is refused instead of bringing it back.
+    await call(agent, "delete_shapes", { board: board.id, ids: ["same"] });
+    expect((await call(agent, "update_shapes", { board: board.id, shapes: [{ id: "same", tool: "text", points: [[0, 0]] }] })).status).toBe(400);
+  });
+
+  it("summarise handwriting unless asked for every point", async () => {
+    const ana = await signIn("ana-s@example.com", "Ana");
+    const board = await newBoard(ana);
+    const { agent } = await agentKey(ana);
+    const stroke = Array.from({ length: 300 }, (_, i) => [i, i % 7]);
+    await call(agent, "add_shapes", { board: board.id, shapes: [{ id: "ink", tool: "pen", points: stroke }, { id: "box", tool: "rectangle", points: [[0, 0], [5, 5]] }] });
+    const brief = (await (await call(agent, "read_board", { board: board.id })).json()) as any;
+    const ink = brief.shapes.find((s: any) => s.id === "ink");
+    expect(ink).toMatchObject({ bounds: [0, 0, 299, 6], pointCount: 300 });
+    expect(ink.points).toBeUndefined();
+    expect(brief.shapes.find((s: any) => s.id === "box").points).toHaveLength(2);
+    const full = (await (await call(agent, "read_board", { board: board.id, ids: ["ink"] })).json()) as any;
+    expect(full.shapes).toHaveLength(1);
+    expect(full.shapes[0].points).toHaveLength(300);
+  });
+
+  it("refuse sizes that would swamp every device", async () => {
+    expect(() => cleanShape({ id: "t", tool: "text", points: [[0, 0]], fontSize: 1e9 })).toThrow(/up to 1000/);
+    expect(() => cleanShape({ id: "p", tool: "pen", points: [[0, 0], [2e6, 0]] })).toThrow(/within/);
+    expect(() => cleanShape({ id: "x".repeat(101), tool: "text", points: [[0, 0]] })).toThrow(/at most 100/);
+  });
+
+  it("tell apart one id on two pages", async () => {
+    const ana = await signIn("ana-p@example.com", "Ana");
+    const board = await newBoard(ana);
+    const { agent } = await agentKey(ana);
+    const first = (await (await call(agent, "add_shapes", { board: board.id, shapes: [{ id: "a", tool: "text", points: [[0, 0]] }] })).json()) as { page: string };
+    // A person adds a second page with a shape of the same id.
+    const a = await Client.connect(ana, board.id);
+    a.send({ t: "ops", id: 1, put: [{ id: "~pages", pages: [first.page, "p2"] }, { id: "p2/a", page: "p2", shape: { id: "a", tool: "text", points: [[0, 0]] } }] });
+    await a.next((m) => m.t === "ack");
+    a.close();
+    const vague = await call(agent, "update_shapes", { board: board.id, shapes: [{ id: "a", tool: "text", points: [[1, 1]] }] });
+    expect(((await vague.json()) as { error: string }).error).toMatch(/several pages/);
+    const exact = (await (await call(agent, "delete_shapes", { board: board.id, page: "p2", ids: ["a"] })).json()) as { deleted: string[] };
+    expect(exact.deleted).toEqual(["a"]);
+    const read = (await (await call(agent, "read_board", { board: board.id })).json()) as any;
+    expect(read.pages).toEqual([{ key: first.page, index: 0, shapes: 1 }, { key: "p2", index: 1, shapes: 0 }]);
+  });
+
+  it("limit MCP batches", async () => {
+    const ana = await signIn("ana-b@example.com", "Ana");
+    const { agent } = await agentKey(ana);
+    const batch = Array.from({ length: 11 }, (_, i) => ({ jsonrpc: "2.0", id: i, method: "ping" }));
+    expect((await rpc(agent, batch)).status).toBe(400);
+    const ok = await rpc(agent, batch.slice(0, 3));
+    expect(ok.body).toHaveLength(3);
   });
 
   it("publish a guide and a command-line client", async () => {
@@ -137,6 +204,25 @@ describe("agent tools", () => {
     expect(text).toContain("claude mcp add --transport http inkboard https://inkboard.test/mcp");
     expect(text).toContain("/api/agent/add_shapes");
     expect(await (await SELF.fetch("https://inkboard.test/cli.mjs")).text()).toContain("/api/agent/");
+  });
+});
+
+describe("who is here", () => {
+  it("drops people whose access was removed", async () => {
+    const ana = await signIn("ana-h@example.com", "Ana");
+    const ben = await signIn("ben-h@example.com", "Ben");
+    const board = await newBoard(ana);
+    await api(ana, "PUT", `/api/boards/${board.id}/members`, { email: ben.email, role: "editor" });
+    const a = await Client.connect(ana, board.id);
+    const b = await Client.connect(ben, board.id);
+    const join = await a.next((m) => m.t === "join");
+    const here = async () => ((await (await api(ana, "GET", "/api/boards")).json()) as { boards: { id: string; here: string[] }[] }).boards.find((x) => x.id === board.id)!.here;
+    await expect.poll(here).toEqual(expect.arrayContaining(["Ana", "Ben"]));
+    await api(ana, "DELETE", `/api/boards/${board.id}/members/${ben.email}`);
+    expect((await a.next((m) => m.t === "leave")).conn).toBe(join.conn);
+    await expect.poll(here).toEqual(["Ana"]);
+    a.close();
+    b.close();
   });
 });
 

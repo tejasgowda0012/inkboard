@@ -55,8 +55,9 @@ interface BoardRow {
   live_at?: number;
 }
 
-/** Who is on a board is trusted for this long after a room last wrote it. */
-const LIVE_MS = 12 * 3600 * 1000;
+/** Who is on a board is trusted for this long after a room last wrote it
+ * (rooms rewrite it every 5 minutes while anyone is connected). */
+const LIVE_MS = 15 * 60 * 1000;
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
@@ -100,7 +101,7 @@ async function route(req: Request, env: Env): Promise<Response> {
 
   const tool = /^\/api\/agent\/([a-z_]+)$/.exec(path);
   if (path === "/mcp" || tool) {
-    if (!user.agent) throw new HttpError(403, "Use an agent key (Settings → Claude → Team boards → Create agent key)", "agent_key");
+    if (!user.agent) throw new HttpError(403, "Use an agent key: in Inkboard, open a board's menu, choose Connect agents…, then Create agent key", "agent_key");
     const boards = agentBoards(env, user);
     if (path === "/mcp") return mcp(boards, req);
     if (method !== "POST" && method !== "GET") return error(405, "Use POST");

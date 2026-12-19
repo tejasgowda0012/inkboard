@@ -254,6 +254,7 @@ impl App {
 
     fn forget_account(&mut self) {
         self.set(|s| s.account = None);
+        self.agent_key = None;
         self.team_boards.clear();
         self.team_listed = false;
         self.live = None;
@@ -390,7 +391,9 @@ impl App {
                     self.show_toast("Board deleted");
                 }
                 Reply::Deleted(_, Err(e)) => self.api_error(&e),
-                Reply::AgentKey(Ok(token)) => {
+                // A key made for someone who has since signed out is dropped.
+                Reply::AgentKey(user, _) if self.me().map(|m| &m.id) != Some(&user) => {}
+                Reply::AgentKey(_, Ok(token)) => {
                     self.agent_key = Some(token);
                     self.full = true;
                 }
@@ -402,7 +405,7 @@ impl App {
                         n => format!("{n} agent keys removed"),
                     });
                 }
-                Reply::AgentKey(Err(e)) | Reply::AgentKeysRemoved(Err(e)) => self.api_error(&e),
+                Reply::AgentKey(_, Err(e)) | Reply::AgentKeysRemoved(Err(e)) => self.api_error(&e),
             }
         }
     }
@@ -1144,8 +1147,14 @@ impl App {
                 }
             }
             Act::SignOut => self.sign_out(),
-            Act::CreateAgentKey => self.request(|a| async move { Reply::AgentKey(cloud::create_agent_key(&a, "Claude").await) }),
-            Act::RemoveAgentKeys => self.request(|a| async move { Reply::AgentKeysRemoved(cloud::remove_agent_keys(&a).await) }),
+            Act::CreateAgentKey => self.request(|a| async move { Reply::AgentKey(a.user.id.clone(), cloud::create_agent_key(&a, "Claude").await) }),
+            Act::RemoveAgentKeys => self.show_overlay(Overlay::Confirm {
+                title: "Remove all agent keys?".into(),
+                body: "Every agent using one of your keys, on any computer, loses access to your boards.".into(),
+                cancel: "Cancel".into(),
+                ok: "Remove".into(),
+                purpose: ConfirmFor::RemoveAgentKeys,
+            }),
             Act::AccountMenu => self.menu(MenuKind::Account, act),
             Act::Filter(tab) => {
                 self.tab = *tab;
@@ -1201,6 +1210,10 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    pub(super) fn remove_agent_keys(&mut self) {
+        self.request(|a| async move { Reply::AgentKeysRemoved(cloud::remove_agent_keys(&a).await) });
     }
 
     pub(super) fn invite(&mut self, email: String, role: Role) {
@@ -1367,7 +1380,7 @@ pub(super) fn menu_rows(app: &App, kind: &MenuKind) -> Option<(f32, Vec<Option<(
             let mut rows = vec![
                 row(Some(Ico::Gear), "Settings", false, Act::Settings),
                 row(Some(Ico::Hand), "Phone pad", false, Act::Remote),
-                row(Some(Ico::Claude), "Claude", false, Act::Claude),
+                row(Some(Ico::Claude), "Connect agents…", false, Act::Claude),
             ];
             if let Some((version, _)) = &app.update {
                 rows.push(Some((
@@ -1608,7 +1621,10 @@ mod tests {
         assert!(ben.layout().iter().any(|n| matches!(&n.look, Look::Cursor { name, .. } if name == "Claude")));
         ben.frame(t + 20);
         snapshot(&ben, "ben-sees-agent");
+        ana.run(Act::Claude);
         ana.run(Act::RemoveAgentKeys);
+        assert!(ana.agent_key.is_some(), "nothing is removed before confirming");
+        ana.run(Act::Done);
         pump(&mut [&mut ana], &mut t, |a| a[0].agent_key.is_none());
         assert!(cloud::http::api_blocking(&server, "POST", "/api/agent/list_boards", Some(&key), None).is_err(), "removed keys stop working");
 
@@ -1808,6 +1824,36 @@ mod tests {
         let nodes = app.layout();
         assert!(nodes.iter().any(|n| matches!(&n.look, Look::Label { text, .. } if text == "Create your first board")));
         assert_eq!(nodes.iter().filter(|n| n.act == Some(Act::NewBoard)).count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn agent_keys_belong_to_whoever_made_them() {
+        let (mut app, dir) = offline_app(Default::default());
+        sign_in_here(&mut app);
+        app.agent_key = Some("ink_agent_x".into());
+        app.sign_out();
+        assert_eq!(app.agent_key, None, "the next person must not see it");
+        // A key that arrives after its maker signed out is dropped.
+        sign_in_here(&mut app);
+        app.cloud_tx.send(Reply::AgentKey("someone-else".into(), Ok("ink_agent_y".into()))).unwrap();
+        app.take_cloud();
+        assert_eq!(app.agent_key, None);
+        app.cloud_tx.send(Reply::AgentKey("u1".into(), Ok("ink_agent_z".into()))).unwrap();
+        app.take_cloud();
+        assert_eq!(app.agent_key.as_deref(), Some("ink_agent_z"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_library_keeps_who_is_here_current() {
+        let (mut app, dir) = offline_app(Default::default());
+        assert_eq!(app.library_refresh_deadline(), None, "signed out: nothing to refresh");
+        sign_in_here(&mut app);
+        app.team_listed = true;
+        let due = app.library_refresh_deadline().expect("signed in on the library");
+        app.frame(due.max(app.now) + 1);
+        assert_eq!(app.library_refresh_deadline(), Some(app.now + super::super::LIBRARY_REFRESH_MS));
         let _ = std::fs::remove_dir_all(dir);
     }
 

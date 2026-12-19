@@ -363,6 +363,9 @@ fn disk_job(dir: &Path, job: Job) -> Option<Done> {
 
 // ------------------------------------------------------------ settings
 
+/// How often the library refreshes the team board list while it shows.
+const LIBRARY_REFRESH_MS: u64 = 30_000;
+
 /// How far ahead the live stroke is drawn for each prediction level, in ms.
 const PREDICT_MS: [f64; 4] = [0.0, 12.0, 24.0, 36.0];
 
@@ -1043,6 +1046,7 @@ enum ConfirmFor {
     Delete(String),
     DeleteTeam(String),
     RemoveMember(String),
+    RemoveAgentKeys,
     DeletePage,
     Install(String),
 }
@@ -1272,6 +1276,8 @@ pub struct App {
     sign_in: Option<SignIn>,
     team_boards: Vec<CloudBoard>,
     team_listed: bool,
+    /// When the library next asks the server who is on which board.
+    team_refresh_at: u64,
     tab: Tab,
     /// Team boards known to have been shared with named people.
     invited: HashSet<String>,
@@ -1463,6 +1469,7 @@ impl App {
             sign_in: None,
             team_boards: Vec::new(),
             team_listed: false,
+            team_refresh_at: 0,
             tab: Tab::All,
             invited: HashSet::new(),
             agent_key: None,
@@ -1611,6 +1618,11 @@ impl App {
         overlay.into_iter().chain(toast).min()
     }
 
+    /// While the library shows team boards, it keeps "here now" current.
+    fn library_refresh_deadline(&self) -> Option<u64> {
+        (self.screen == Screen::Library && self.account().is_some() && self.team_listed).then_some(self.team_refresh_at)
+    }
+
     /// When [`App::frame`] next needs to run even without input.
     pub fn next_deadline(&self) -> Option<u64> {
         [
@@ -1622,6 +1634,7 @@ impl App {
             self.animation_deadline(),
             self.pad_seen.filter(|_| self.pad_shown()).map(|t| t + PAD_TTL),
             self.live_deadline(),
+            self.library_refresh_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1636,6 +1649,10 @@ impl App {
         self.take_net();
         self.take_cloud();
         self.take_room();
+        if self.library_refresh_deadline().is_some_and(|t| self.now >= t) {
+            self.team_refresh_at = self.now + LIBRARY_REFRESH_MS;
+            self.refresh_team();
+        }
         self.ed.tick(self.now);
         self.take_editor_events();
         self.send_presence();
@@ -3167,6 +3184,7 @@ impl App {
                 }
                 ConfirmFor::DeletePage => self.change_page(PageChange::Delete),
                 ConfirmFor::DeleteTeam(id) => self.delete_team(id),
+                ConfirmFor::RemoveAgentKeys => self.remove_agent_keys(),
                 ConfirmFor::RemoveMember(email) => {
                     self.remove_member(email);
                     self.share_panel();
